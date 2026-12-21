@@ -1,5 +1,6 @@
+import {evaluateRulesets} from '../core/index.ts'
+import {RULESET_NAME,CHECKS_NAME as name,desiredRuleset} from '../core/policy.ts'
 const context='tekal/governance'
-const name='Tekal governance required checks'
 const positive=(n:number)=>Number.isSafeInteger(n)&&n>0
 const sha=(s:string)=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s)
 function need(ok:unknown,message:string):asserts ok {if(!ok) throw Error(message)}
@@ -7,21 +8,61 @@ export function numeric(value:string|undefined){
   need(value && /^[1-9]\d*$/.test(value) && positive(Number(value)),'缺少或无效的可信 App ID 或检查样例 ID')
   return Number(value)
 }
-function bindings(rules:any[]){
-  return rules.filter(r=>r.type==='required_status_checks').flatMap(r=>r.parameters.required_status_checks)
-    .filter(c=>c.context===context)
+function strict(rule:any){
+  const p=rule?.parameters
+  return p?.strict_required_status_checks_policy===true &&
+    (p.do_not_enforce_on_create===undefined||p.do_not_enforce_on_create===false)
 }
 export function bound(rules:any[],app:number){
-  const all=bindings(rules)
-  return all.length>0 && all.every(c=>c.integration_id===app)
+  const checks=rules.filter(r=>r.type==='required_status_checks')
+  if(!positive(app)||checks.length!==1||!strict(checks[0])) return false
+  const entries=checks[0].parameters.required_status_checks
+  return Array.isArray(entries)&&entries.length===1&&entries[0]?.context===context&&entries[0].integration_id===app
+}
+export async function inspectRules(root:string,app:number,get:(path:string)=>Promise<any>){
+  const path=root+'/rulesets'
+  const list=await get(path+'?includes_parents=true&per_page=100')
+  need(Array.isArray(list),'规则集列表无效')
+  const details:any[]=[]
+  for(const row of list){
+    need(positive(row?.id),'规则集编号无效')
+    const detail=await get(path+'/'+row.id)
+    need(detail?.id===row.id&&detail.name===row.name&&typeof detail.name==='string'&&
+      typeof detail.target==='string'&&Array.isArray(detail.rules),'规则集详情不完整')
+    need(['source','source_type','target'].every(k=>row[k]===undefined||detail[k]===undefined||row[k]===detail[k]),'规则集来源不一致')
+    details.push({...detail,source:detail.source??row.source,source_type:detail.source_type??row.source_type})
+  }
+  const repo=root.slice('/repos/TekalApp/'.length)
+  const baseline=details.filter(r=>r.name!==name)
+  const base=evaluateRulesets(baseline,repo,app)
+  const full=evaluateRulesets(details,repo,app)
+  const effective=await get(root+'/rules/branches/main?per_page=100')
+  need(Array.isArray(effective),'生效规则响应无效')
+  const drift=[...base.drift]
+  if(base.status!=='compliant') drift.push('baseline:'+base.status)
+  const managed=baseline.find(r=>r.name===RULESET_NAME)
+  if(!managed||managed.enforcement!=='active'||managed.source_type!=='Repository'||managed.source!==root.slice(7))
+    drift.push('baseline:source-or-enforcement')
+  for(const expected of desiredRuleset().rules as any[]){
+    const matches=effective.filter(r=>r.type===expected.type)
+    const rule=matches[0]
+    if(matches.length!==1||Object.entries(expected.parameters??{}).some(([k,v])=>
+      JSON.stringify(rule.parameters?.[k])!==JSON.stringify(v))) drift.push('rule:'+expected.type)
+  }
+  const baselineReady=drift.length===0
+  for(const reason of full.drift) if(!drift.includes(reason)) drift.push(reason)
+  const independent=details.find(r=>r.name===name)
+  const pending=!independent&&!effective.some(r=>r.type==='required_status_checks')
+  const active=!!independent&&full.status==='compliant'&&bound(effective,app)
+  if(!pending&&!active) drift.push('rule:required_status_checks')
+  return {drift,baselineReady,activation:pending?'pending':active?'active':'invalid',rulesetId:independent?.id}
 }
 type Options={
   id:number,root:string,app:number,main:string,apply:boolean,env:NodeJS.ProcessEnv,
   get:(path:string)=>Promise<any>,create:(body:unknown)=>Promise<any>
 }
 export async function activate({id,root,app,main,apply,env,get,create}:Options){
-  const path=root+'/rulesets'
-  const effective=()=>get(root+'/rules/branches/main?per_page=100')
+
   const desired={
     name,target:'branch',enforcement:'active',bypass_actors:[],
     conditions:{ref_name:{include:['refs/heads/main'],exclude:[]}},
@@ -30,23 +71,14 @@ export async function activate({id,root,app,main,apply,env,get,create}:Options){
     }}]
   }
   async function find(){
-    const list=await get(path+'?includes_parents=true&per_page=100')
-    const matches=list.filter((r:any)=>r.name===name)
-    need(matches.length<=1,'存在同名规则集冲突')
-    if(!matches.length) return
-    const row=matches[0]
-    need(positive(row.id)&&row.source_type==='Repository'&&row.source===root.slice(7),'规则集来源不匹配')
-    const actual=await get(path+'/'+row.id)
-    const ref=actual.conditions?.ref_name
-    need(actual.id===row.id&&actual.name===name&&actual.target==='branch'&&actual.enforcement==='active'&&
-      Array.isArray(actual.bypass_actors)&&!actual.bypass_actors.length&&
-      JSON.stringify(ref?.include)==='["refs/heads/main"]'&&JSON.stringify(ref.exclude)==='[]'&&
-      actual.rules?.length===1&&bound(actual.rules,app)&&
-      actual.rules[0].parameters.required_status_checks.length===1&&
-      actual.rules[0].parameters.strict_required_status_checks_policy===true&&
-      actual.rules[0].parameters.do_not_enforce_on_create!==true&&
-      bound(await effective(),app),'独立规则集或实际绑定不符，禁止覆盖')
-    return row.id as number
+    const r=await get(root)
+    need(r?.id===id&&r.full_name===root.slice(7)&&r.owner?.login==='TekalApp'&&r.private===false&&
+      r.visibility==='public'&&r.fork===false&&r.archived===false&&!r.disabled&&r.default_branch==='main'&&
+      (await get(root+'/hash-algorithm')).hash_algorithm==='sha256'&&
+      (await get(root+'/branches/main')).commit.sha===main,'仓库或 main 已变化')
+    const state=await inspectRules(root,app,get)
+    need(!state.drift.length,'基线或独立规则集异常，禁止覆盖')
+    return state.rulesetId
   }
   async function signed(hash:string){
     need(sha(hash),'提交必须使用 SHA-256')
@@ -80,9 +112,7 @@ export async function activate({id,root,app,main,apply,env,get,create}:Options){
     return run.head_sha
   }
   need(await sample(success,'success')!==await sample(failure,'failure'),'正反样例须使用不同提交')
-  const rules=await effective()
-  need(!bindings(rules).length,'已有同名必需检查，禁止重复创建')
-  need((await get(root)).id===id&&(await get(root+'/branches/main')).commit.sha===main,'仓库或 main 已变化')
+  need(!await find(),'规则集已变化，请重新预演')
   if(!apply) return {status:'would-create',desired}
   const created=await create(desired)
   need(positive(created?.id)&&await find()===created.id,'创建后回读失败，请先审计')

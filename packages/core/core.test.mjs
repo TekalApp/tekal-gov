@@ -5,7 +5,7 @@ import {Worker} from 'node:worker_threads'
 
 registerHooks({resolve(specifier, context, next) {
   if (context.parentURL?.endsWith('/packages/core/index.ts') && specifier === './files.ts') {
-    return {shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent('export const files=repo=>globalThis.__coreFiles(repo)')}
+    return {shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent('export const files=repo=>globalThis.__coreFiles(repo); export const mergeManagedFile=(...args)=>globalThis.__coreMerge(...args)')}
   }
   if (context.parentURL?.endsWith('/packages/core/index.ts') && specifier === '../checks/index.ts') {
     return {shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent('export const check=(...args)=>globalThis.__coreCheck(...args)')}
@@ -13,12 +13,16 @@ registerHooks({resolve(specifier, context, next) {
   return next(specifier, context)
 }})
 globalThis.__coreFiles = () => ({'AGENTS.md': '治理入口\n'})
+globalThis.__coreMerge = (repo, path, content) => ({status: content === '治理入口\n' ? 'unchanged' : 'update', content: '治理入口\n'})
 globalThis.__coreCheck = async () => ({passed: true, autoMerge: false})
-const {reconcile} = await import('./index.ts')
+const APP = {id: 123, login: 'tekal-governance[bot]', type: 'Bot'}
+const GOV_APP_ID = 1
+const APP_META = {id: GOV_APP_ID, slug: 'tekal-governance'}
+const {reconcile, evaluateRulesets} = await import('./index.ts')
 
 const ORG = 'TekalApp', REPO = 'demo', ROOT = '/repos/TekalApp/demo'
 const sha = char => char.repeat(64)
-const BASE = sha('b'), TREE = sha('c'), ROOT_COMMIT = sha('d'), OLD_BLOB = sha('e'), NEW_TREE = sha('f'), HEAD = sha('1')
+const BASE = sha('b'), TREE = sha('c'), ROOT_COMMIT = sha('d'), OLD_BLOB = sha('e'), NEW_TREE = sha('f'), HEAD = sha('1'), ADVANCED = sha('2')
 const m0 = {number:17,title:'M0',state:'open'}
 const ISSUE_MARKER = '<!-- tekal-governance:onboarding:v1 -->'
 const PR_MARKER = '<!-- tekal-governance:pull-request:v1 -->'
@@ -33,7 +37,7 @@ const commit = (extra = {}) => ({
   sha: BASE, tree: {sha: TREE}, parents: [{sha: sha('a')}],
   message: 'chore: 初始化', verification: {verified: true}, ...extra
 })
-const issue = (body = `${ISSUE_MARKER}\n接入\n`, extra = {}) => ({milestone:m0, number: 2, state: 'open', body, ...extra})
+const issue = (body = `${ISSUE_MARKER}\n接入\n`, extra = {}) => ({milestone:m0, number: 2, state: 'open', body, user: APP, performed_via_github_app: APP_META, ...extra})
 const rulesetBody = () => ({
   name: 'Tekal main baseline', target: 'branch', enforcement: 'active', bypass_actors: [],
   conditions: {ref_name: {include: ['refs/heads/main'], exclude: []}},
@@ -53,20 +57,36 @@ const pathOf = url => new URL(url).pathname
 function harness(options = {}) {
   const state = {
     repo: repository(options.repo), main: options.empty ? null : {object: {sha: BASE}},
-    milestones:[], issues: options.issue ? [issue()] : [], rulesets: options.rulesets || [], pulls: [],
+    milestones:[], issues: options.issue ? [options.issue] : [], rulesets: options.rulesets || [], pulls: [],
     issueBody: options.issue?.body, rootVerified: options.rootVerified !== false,
     fileMatches: options.fileMatches !== false, treeTruncated: false, branch: null, ...options.state
   }
   const calls = []
   globalThis.__coreFiles = () => options.files || {'AGENTS.md': '治理入口\n'}
+  globalThis.__coreMerge = options.merge || ((repo, path, content) => ({
+    status: content === '治理入口\n' ? 'unchanged' : 'update', content: '治理入口\n'
+  }))
   async function fetchMock(url, init = {}) {
     const raw = pathOf(url)
     const path = raw.replace('/repos/' + state.repo.full_name, ROOT), method = init.method || 'GET'
     const body = init.body ? JSON.parse(init.body) : undefined
-    calls.push({path, method, body})
+    calls.push({path, method, body, headers: init.headers})
     const auto = /\/(git|pulls|contents)(\/|$)/.test(path)
-    assert.equal(init.headers.Authorization, 'Bearer ' + (auto ? 'auto-test-value' : 'gov-test-value'))
+    const shared = raw === '/repos/TekalApp/tekal-gov' || raw === '/repos/TekalApp/tekal-gov/issues/1'
+    const readToken = options.readToken
+    const ownSharedRepo = shared && (raw === '/repos/' + state.repo.full_name || raw.startsWith('/repos/' + state.repo.full_name + '/'))
+    const expected = shared && !ownSharedRepo ? (readToken ? 'Bearer ' + readToken : undefined) : 'Bearer ' + (auto ? 'auto-test-value' : 'gov-test-value')
+    if (ownSharedRepo) assert([undefined, expected].includes(init.headers.Authorization))
+    else assert.equal(init.headers.Authorization, expected)
     if (options.deny === path) return json({},403)
+    if (path.endsWith('/hash-algorithm') && method === 'GET') {
+      return json(Object.hasOwn(options, 'algorithm') ? options.algorithm : {hash_algorithm: 'sha256'})
+    }
+    if (raw === '/repos/TekalApp/tekal-gov' && method === 'GET') {
+      if (ownSharedRepo) return json(state.repo)
+      return json({id: 1, full_name: 'TekalApp/tekal-gov', owner: {login: ORG}, private: false,
+        visibility: 'public', fork: false, ...options.sharedRepo})
+    }
     if (raw === '/repos/TekalApp/tekal-gov/issues/1' && method === 'GET') return json(issue('初始化',{number:1,state:'closed'}))
     if (path === ROOT + '/contents/README.md' && method === 'PUT') {
       assert.equal(body.branch,'main')
@@ -124,6 +144,7 @@ function harness(options = {}) {
       return json({sha: created})
     }
     if (path === `${ROOT}/git/commits/${BASE}` && method === 'GET') return json(commit())
+    if (path === `${ROOT}/git/commits/${ADVANCED}` && method === 'GET') return json(commit({sha: ADVANCED}))
     if (path === `${ROOT}/git/commits/${ROOT_COMMIT}` && method === 'GET') {
       return json(commit({sha: ROOT_COMMIT, tree: {sha: TREE}, parents: [],
         message: 'chore(governance): 初始化仓库', verification: {verified: state.rootVerified}}))
@@ -136,7 +157,7 @@ function harness(options = {}) {
       return json({sha: body.base_tree ? NEW_TREE : TREE, truncated: false, tree: []})
     }
     if (path === `${ROOT}/git/trees/${TREE}` && method === 'GET') {
-      const tree = state.fileMatches ? [{path: 'AGENTS.md', mode: '100644', type: 'blob', sha: OLD_BLOB}] : []
+      const tree = state.tree || (state.fileMatches ? [{path: 'AGENTS.md', mode: '100644', type: 'blob', sha: OLD_BLOB}] : [])
       return json({sha: TREE, truncated: state.treeTruncated, tree})
     }
     if (path === `${ROOT}/git/blobs` && method === 'POST') return json({sha: NEW_TREE})
@@ -155,7 +176,7 @@ function harness(options = {}) {
     if (path === `${ROOT}/pulls` && method === 'GET') return json(state.pulls)
     if (path === `${ROOT}/pulls` && method === 'POST') {
       const created = {number: 3, state: 'open', body: body.body, html_url: 'https://example.test/pr/3',
-        base: {ref: 'main'}, head: {ref: body.head, sha: HEAD, repo: {id: 5}}}
+        base: {ref: 'main', sha: state.main?.object?.sha || ROOT_COMMIT}, head: {ref: body.head, sha: HEAD, repo: {id: 5}}}
       state.pulls.push(created)
       return json(created)
     }
@@ -195,9 +216,9 @@ test('复用接入 Issue、保留已有保护且文件一致时零写入', async
     conditions: {ref_name: {include: ['main']}}, rules: [{type: 'deletion'}]}
   const h = harness({issue: issue(), rulesets: [protectedRuleset]})
   t.mock.method(globalThis, 'fetch', h.fetchMock)
-  const first = await reconcile(REPO, 'gov-test-value', 'auto-test-value', {})
+  const first = await reconcile(REPO, 'gov-test-value', 'auto-test-value', {}, {governanceAppId: GOV_APP_ID})
   const writesAfterFirst = h.calls.filter(call => call.method !== 'GET').length
-  const second = await reconcile(REPO, 'gov-test-value', 'auto-test-value', {})
+  const second = await reconcile(REPO, 'gov-test-value', 'auto-test-value', {}, {governanceAppId: GOV_APP_ID})
   assert.equal(first.ruleset.status, 'existing-protection-preserved')
   assert.equal(first.pullRequest, null)
   assert.equal(first.requiredChecksActivated, false)
@@ -214,7 +235,7 @@ test('空仓签名根提交、规则集回读与受管 PR 幂等', async t => {
   const h = harness({empty: true, fileMatches: false,
     repo: {size: 0, allow_auto_merge: true}, state: {main: null}})
   t.mock.method(globalThis, 'fetch', h.fetchMock)
-  const first = await reconcile(REPO, 'gov-test-value', 'auto-test-value', {repository: {id: 5, full_name: `${ORG}/${REPO}`}})
+  const first = await reconcile(REPO, 'gov-test-value', 'auto-test-value', {repository: {id: 5, full_name: `${ORG}/${REPO}`}}, {governanceAppId: GOV_APP_ID})
   assert.equal(first.rootCommit, ROOT_COMMIT)
   assert.equal(first.ruleset.status, 'created-and-verified')
   assert.equal(first.pullRequest.state, 'created')
@@ -232,7 +253,7 @@ test('空仓签名根提交、规则集回读与受管 PR 幂等', async t => {
   assert.match(createdPull.body.body, /^Refs #2$/m)
   assert(!h.calls.some(call => call.path.endsWith('/merge')))
 
-  const second = await reconcile(REPO, 'gov-test-value', 'auto-test-value', {})
+  const second = await reconcile(REPO, 'gov-test-value', 'auto-test-value', {}, {governanceAppId: GOV_APP_ID})
   assert.equal(second.issueCreated, false)
   assert.equal(second.pullRequest.state, 'existing')
   const count = (path, method) => h.calls.filter(call => call.path === path && call.method === method).length
@@ -243,16 +264,35 @@ test('空仓签名根提交、规则集回读与受管 PR 幂等', async t => {
   assert.equal(count(`${ROOT}/git/refs`, 'POST'), 1)
 })
 
+test('已有接入 PR 的 base 变化可恢复，不强推不重复开 PR 不丢失用户更改', async t => {
+  const h = harness({empty: true, fileMatches: false, repo: {size: 0}, state: {main: null}})
+  t.mock.method(globalThis, 'fetch', h.fetchMock)
+  const first = await execute()
+  assert.equal(first.pullRequest.state, 'created')
+  const original = structuredClone(h.state.pulls[0])
+  h.state.main = {object: {sha: ADVANCED}}
+  const second = await execute()
+  assert.equal(second.pullRequest.state, 'needs-rebase')
+  assert.equal(second.pullRequest.number, original.number)
+  assert.match(second.pullRequest.recovery, /禁止强推/)
+  assert(second.drift.includes(`existing-pull-base-or-tree-changed:${original.number}`))
+  assert.deepEqual(h.state.pulls, [original])
+  assert.equal(h.calls.filter(call => call.path === ROOT + '/pulls' && call.method === 'POST').length, 1)
+  assert.equal(h.calls.filter(call => call.path === ROOT + '/git/commits' && call.method === 'POST').length, 1)
+  assert.equal(h.calls.filter(call => call.path === ROOT + '/git/refs' && call.method === 'POST').length, 1)
+  assert(!h.calls.some(call => call.method === 'PATCH' && call.path.startsWith(ROOT + '/git/ref/')))
+})
+
 test('根提交未 verified 时停止后续规则和 PR 写入', async t => {
   const h = harness({empty: true, rootVerified: false, issue: issue(),
     repo: {size: 0}, state: {main: null}})
   t.mock.method(globalThis, 'fetch', h.fetchMock)
-  await assert.rejects(reconcile(REPO, 'gov-test-value', 'auto-test-value', {}), /签名/)
+  await assert.rejects(reconcile(REPO, 'gov-test-value', 'auto-test-value', {}, {governanceAppId: GOV_APP_ID}), /签名/)
   assert.equal(h.calls.filter(call => call.path === `${ROOT}/git/refs` && call.method === 'POST').length, 0)
   assert.equal(h.calls.filter(call => call.path === `${ROOT}/rulesets` && call.method === 'POST').length, 0)
   assert.equal(h.calls.filter(call => call.path === `${ROOT}/pulls` && call.method === 'POST').length, 0)
   assert.match(h.state.issueBody, /"status": "failed"/)
-  await assert.rejects(reconcile(REPO,'gov-test-value','auto-test-value',{}), /签名/)
+  await assert.rejects(reconcile(REPO,'gov-test-value','auto-test-value',{}, {governanceAppId: GOV_APP_ID}), /签名/)
   assert.equal(h.calls.filter(c=>c.path.endsWith('/contents/README.md')).length,1)
 })
 
@@ -264,8 +304,153 @@ test('非法受管路径和不完整文件树在写入前停止', async t => {
 
   const truncated = harness({issue: issue(), state: {treeTruncated: true}})
   t.mock.method(globalThis, 'fetch', truncated.fetchMock)
-  await assert.rejects(reconcile(REPO, 'gov-test-value', 'auto-test-value', {}), /文件树不完整/)
+  await assert.rejects(reconcile(REPO, 'gov-test-value', 'auto-test-value', {}, {governanceAppId: GOV_APP_ID}), /文件树不完整/)
   assert.equal(truncated.calls.filter(call => call.path === `${ROOT}/pulls` && call.method === 'POST').length, 0)
+})
+
+test('hash-algorithm 元数据门禁先于所有写入，异常值零写', async t => {
+  for (const algorithm of [{hash_algorithm: 'sha1'}, {hash_algorithm: ''}, {}, null, {hash_algorithm: 'unknown'}]) {
+    const h = harness({algorithm})
+    const mock = t.mock.method(globalThis, 'fetch', h.fetchMock)
+    await assert.rejects(execute(), /hash_algorithm=sha256/)
+    assert.deepEqual(h.calls.map(call => call.path), [ROOT, ROOT + '/hash-algorithm'])
+    assert(h.calls.every(call => call.method === 'GET'))
+    mock.mock.restore()
+  }
+  const h = harness({deny: ROOT + '/hash-algorithm'})
+  t.mock.method(globalThis, 'fetch', h.fetchMock)
+  await assert.rejects(execute(), {status: 403})
+  assert(h.calls.every(call => call.method === 'GET'))
+})
+
+test('伪造接入标记与缺少可信治理 App ID 在写入前拒绝', async t => {
+  const cases = [
+    [issue(undefined, {performed_via_github_app: {id: 999, slug: 'other'}}), {governanceAppId: GOV_APP_ID}, /标记来源不可信/],
+    [issue(undefined, {performed_via_github_app: null}), {governanceAppId: GOV_APP_ID}, /标记来源不可信/],
+    [issue(undefined, {user: {id: 123, login: 'owner', type: 'User'}}), {governanceAppId: GOV_APP_ID}, /标记来源不可信/],
+    [issue(undefined, {user: {id: 123, login: 'tekal-governance', type: 'Bot'}}), {governanceAppId: GOV_APP_ID}, /标记来源不可信/],
+    [issue(), undefined, /缺少可信治理 App ID/]
+  ]
+  for (const [candidate, opts, expected] of cases) {
+    const forged = harness({state: {issues: [candidate]}})
+    const mock = t.mock.method(globalThis, 'fetch', forged.fetchMock)
+    await assert.rejects(reconcile(REPO, 'gov-test-value', 'auto-test-value', {}, opts), expected)
+    assert(forged.calls.every(call => call.method === 'GET'))
+    mock.mock.restore()
+  }
+})
+
+test('巡检保留已批准自动合并，不重置仓库自动合并设置', async t => {
+  const h = harness({issue: issue(), repo: {allow_auto_merge: true}, rulesets: [{...rulesetBody(), id: 7}]})
+  t.mock.method(globalThis, 'fetch', h.fetchMock)
+  const result = await execute()
+  assert.equal(result.autoMerge, false)
+  assert.equal(h.state.repo.allow_auto_merge, true)
+  assert(!h.calls.some(call => call.method === 'PATCH' && call.path === ROOT))
+})
+
+test('受管文件合并保留扩展与执行位，冲突停止后续写入', async t => {
+  const merged = []
+  const h = harness({issue: issue(), rulesets: [{...rulesetBody(), id: 7}], fileMatches: false,
+    state: {tree: [{path: 'AGENTS.md', mode: '100755', type: 'blob', sha: OLD_BLOB}]},
+    merge: (repo, path, current) => {
+      merged.push([repo, path, current])
+      return {status: 'update', content: current + '用户扩展\n'}
+    }})
+  const mock = t.mock.method(globalThis, 'fetch', h.fetchMock)
+  await execute()
+  assert.deepEqual(merged, [[REPO, 'AGENTS.md', '治理入口\n']])
+  const blob = h.calls.find(call => call.path === ROOT + '/git/blobs' && call.method === 'POST')
+  assert.equal(Buffer.from(blob.body.content, 'base64').toString(), '治理入口\n用户扩展\n')
+  const tree = h.calls.find(call => call.path === ROOT + '/git/trees' && call.method === 'POST')
+  assert.equal(tree.body.tree[0].mode, '100755')
+  mock.mock.restore()
+
+  const conflict = harness({issue: issue(), fileMatches: true,
+    files: {'AGENTS.md': '治理入口\n', 'CLAUDE.md': '工具入口\n'},
+    state: {tree: [
+      {path: 'AGENTS.md', mode: '100644', type: 'blob', sha: OLD_BLOB},
+      {path: 'CLAUDE.md', mode: '100644', type: 'blob', sha: OLD_BLOB}
+    ]},
+    merge: (repo, path) => path === 'AGENTS.md'
+      ? {status: 'update', content: '治理入口\n用户扩展\n'}
+      : {status: 'conflict', reason: '用户修改受管块'}})
+  t.mock.method(globalThis, 'fetch', conflict.fetchMock)
+  await assert.rejects(execute(), /冲突.*用户修改受管块/)
+  assert(!conflict.calls.some(call => call.method === 'POST' && call.path === ROOT + '/git/blobs'))
+  assert(!conflict.calls.some(call => call.method !== 'GET' && call.path !== ROOT + '/issues/2'))
+})
+
+test('evaluateRulesets 仅接受完整严格基线，无 App 时拒绝检查规则', () => {
+  const baseline = {...rulesetBody(), id: 7}
+  assert.deepEqual(evaluateRulesets([baseline], REPO), {status: 'compliant', drift: []})
+  assert.deepEqual(evaluateRulesets([], REPO), {status: 'missing', drift: []})
+  assert.equal(evaluateRulesets([baseline, {...baseline, id: 8}], REPO).status, 'conflict')
+  const changes = [
+    rule => {rule.enforcement = 'disabled'},
+    rule => {rule.target = 'tag'},
+    rule => {rule.bypass_actors = [{actor_id: 1}]},
+    rule => {rule.conditions.ref_name.include = ['main']},
+    rule => {rule.conditions.ref_name.exclude = ['refs/heads/main']},
+    rule => {rule.rules[3].parameters.required_approving_review_count = 1},
+    rule => {rule.rules[3].parameters.allowed_merge_methods = ['merge']},
+    rule => {rule.rules[3].parameters.extra = true},
+    rule => {rule.rules[4] = {type: 'required_signatures', parameters: {}}},
+  ]
+  for (const change of changes) {
+    const rule = structuredClone(baseline)
+    change(rule)
+    assert.equal(evaluateRulesets([rule], REPO).status, 'drift')
+  }
+  const params = {strict_required_status_checks_policy: true,
+    required_status_checks: [{context: 'tekal/governance', integration_id: 123}]}
+  const checks = {...rulesetBody(), id: 8, name: 'Tekal governance required checks',
+    source_type: 'Repository', source: 'TekalApp/demo', rules: [{type: 'required_status_checks', parameters: params}]}
+  assert.equal(evaluateRulesets([baseline, checks], REPO).status, 'drift')
+  assert.equal(evaluateRulesets([baseline, checks], REPO, 123).status, 'compliant')
+  assert.equal(evaluateRulesets([baseline, checks], REPO, 456).status, 'drift')
+  assert.equal(evaluateRulesets([baseline], '../bad').status, 'conflict')
+  assert.equal(evaluateRulesets([null], REPO).status, 'conflict')
+  const extraRuleKey = structuredClone(checks)
+  extraRuleKey.rules[0].unexpected = true
+  assert.equal(evaluateRulesets([baseline, extraRuleKey], REPO, 123).status, 'drift')
+  const extraParam = structuredClone(checks)
+  extraParam.rules[0].parameters.unexpected = true
+  assert.equal(evaluateRulesets([baseline, extraParam], REPO, 123).status, 'drift')
+})
+
+test('共享 Issue 仅用限定只读令牌读取一次，缺失时匿名并验证身份', async t => {
+  const tokenCalls = []
+  const h = harness({repo: {full_name: ORG + '/.github'}, readToken: 'read-test-value',
+    rulesets: [{...rulesetBody(), id: 7}], fileMatches: false})
+  t.mock.method(globalThis, 'fetch', h.fetchMock)
+  const result = await execute('.github', {resolveReadToken: async repo => {tokenCalls.push(repo); return 'read-test-value'}})
+  assert.equal(result.issue, 1)
+  assert.deepEqual(tokenCalls, ['tekal-gov'])
+  const shared = h.calls.filter(call => call.path.startsWith('/repos/TekalApp/tekal-gov'))
+  assert.equal(shared.length, 2)
+  assert(shared.every(call => call.method === 'GET' && call.headers.Authorization === 'Bearer read-test-value'))
+  assert(h.calls.filter(call => call.path !== '/repos/TekalApp/tekal-gov' && call.path !== '/repos/TekalApp/tekal-gov/issues/1')
+    .every(call => call.headers.Authorization !== 'Bearer read-test-value'))
+})
+
+test('匿名共享读取仍核验仓库身份，身份异常零写', async t => {
+  const h = harness({repo: {full_name: ORG + '/.github'}, sharedRepo: {id: 0}})
+  t.mock.method(globalThis, 'fetch', h.fetchMock)
+  await assert.rejects(execute('.github'), /共享 Issue 仓库身份/)
+  assert(h.calls.every(call => call.method === 'GET'))
+  assert(h.calls.filter(call => call.path.startsWith('/repos/TekalApp/tekal-gov'))
+    .every(call => call.headers.Authorization === undefined))
+})
+
+test('PR 事件把只读解析器作为 check 第七参数', async t => {
+  let received
+  globalThis.__coreCheck = async (...args) => {received = args; return {passed: true, autoMerge: false}}
+  const resolveReadToken = async () => 'read-test-value'
+  const event = {number: 8, pull_request: {number: 8}}
+  await reconcile(REPO, 'gov-test-value', 'auto-test-value', event, {resolveReadToken})
+  assert.equal(received.length, 7)
+  assert.equal(received[6], resolveReadToken)
 })
 
 test('Worker 可原生导入 reconcile', async () => {
@@ -280,15 +465,16 @@ test('Worker 可原生导入 reconcile', async () => {
   } finally { await worker.terminate() }
 })
 
-const execute = (repo = REPO) => reconcile(repo,'gov-test-value','auto-test-value',{})
+const execute = (repo = REPO, options = {governanceAppId: GOV_APP_ID}) => reconcile(repo,'gov-test-value','auto-test-value',{},options)
 test('三仓只引用共享 Task，规则列表缺少条件时读取详情，不重复创建',async t=>{
   for (const name of ['tekal-app','.github','tekal-gov']) {
     const rule = {...rulesetBody(),id:7}
     rule.conditions.ref_name = {exclude:[],include:['refs/heads/main']}
     const h = harness({repo:{full_name:ORG+'/'+name},rulesets:[rule],fileMatches:false})
     const mock = t.mock.method(globalThis,'fetch',h.fetchMock)
+    assert.deepEqual(h.state.repo, repository({full_name: ORG + '/' + name}))
     const result = await execute(name)
-    assert.equal(result.ruleset.status,'existing-and-verified')
+    assert.equal(result.ruleset?.status,'existing-and-verified',JSON.stringify(result))
     assert.equal(result.issue,1)
     assert.match(h.state.pulls[0].body,/Refs TekalApp\/tekal-gov#1/)
     assert(!h.calls.some(c=>c.method!=='GET' && /issues|rulesets/.test(c.path)))
@@ -351,30 +537,24 @@ test('关闭的 M0 不重开、不重复创建',async t=>{
 })
 
 test('双规则仅接受可信 App 的独立严格检查，仍严格核验主基线',async t=>{
-  const old = process.env.TEKAL_GOVERNANCE_APP_ID
-  t.after(()=>{
-    if (old === undefined) delete process.env.TEKAL_GOVERNANCE_APP_ID
-    else process.env.TEKAL_GOVERNANCE_APP_ID = old
-  })
-  const h = harness({issue:issue()})
+  const h = harness({issue:issue(undefined, {performed_via_github_app: {id: 123, slug: 'tekal-governance'}})})
   t.mock.method(globalThis,'fetch',h.fetchMock)
-  const run = async (change, expected=false)=>{
+  const run = async (change, expected=false, appId=123)=>{
     const base = {...rulesetBody(),id:7}
     const params = {strict_required_status_checks_policy:true,
       required_status_checks:[{context:'tekal/governance',integration_id:123}]}
     const checks = {...rulesetBody(),id:8,name:'Tekal governance required checks',
       source_type:'Repository',source:'TekalApp/demo',rules:[{type:'required_status_checks',parameters:params}]}
+    h.state.issues[0].performed_via_github_app = {id: appId, slug: 'tekal-governance'}
     h.state.rulesets = [checks,base]
     change(checks,params,base)
-    const result = await execute()
-    assert.equal(result.ruleset.status,expected?'existing-and-verified':'existing-protection-preserved',String(change))
+    const result = await execute(REPO, {governanceAppId: appId})
+    assert.equal(result.ruleset.status,expected?'existing-and-verified':'existing-protection-preserved',String(change)+JSON.stringify(result.drift))
     assert.equal(result.drift.includes('existing-main-protection-not-managed'),!expected)
     assert.equal(result.requiredChecksActivated,false)
   }
-  delete process.env.TEKAL_GOVERNANCE_APP_ID
-  await run(()=>{})
-  process.env.TEKAL_GOVERNANCE_APP_ID = '123'
-  await run(()=>{},true)
+  await run(()=>{},true,123)
+  await run(()=>{},false,456)
   await run(c=>c.name='Other')
   await run(c=>c.source='TekalApp/other')
   await run(c=>c.enforcement='disabled')

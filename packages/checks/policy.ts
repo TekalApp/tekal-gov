@@ -1,4 +1,4 @@
-export const version = 'tekal-v2'
+export const version = 'tekal-v3'
 export function risk(files:any[], internal:boolean) {
   // Only plain text edits qualify. Markdown can contain executable directives.
   return internal && files.length && files.every(f => {

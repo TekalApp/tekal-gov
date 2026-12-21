@@ -2,7 +2,7 @@ import test from 'node:test'
 import {ledger} from '../../services/revocations.ts'
 import assert from 'node:assert/strict'
 import {sign,verify,digest} from './acceptance.ts'
-import {check,configureVerifier,context} from './index.ts'
+import {check,configureVerifier,context,primaryReference} from './index.ts'
 import {version,risk,validCommit,mergePolicy} from './policy.ts'
 const keys=await crypto.subtle.generateKey('Ed25519',false,['sign','verify'])
 const head='a'.repeat(64),base='b'.repeat(64)
@@ -12,8 +12,12 @@ const p={number:4,user:{id:10},title:'修改',state:'open',draft:false,base:{rep
 const issue={number:2,id:3,state:'open',title:'修改',body:'验收',type:{name:'Task'},updated_at:'today',issue_dependencies_summary:{blocked_by:0}}
 const binding={repositoryId:1,issueRepositoryId:1,issue:2,pr:4,base,head,version,
  issueDigest:await digest([3,'修改','验收','Task','today',{blocked_by:0}]),risk:'high'}
+const evidence='https://example.org/test'
+const evidenceDigest='d'.repeat(64),evidenceDescription='reviewed attachment sha256'
+const finalDelivery={result:'pass',releasePending:false,deploymentPending:false,crossRepositoryPending:false,
+  evidence:{algorithm:'SHA-256',digest:evidenceDigest,description:evidenceDescription}}
 const now=Math.floor(Date.now()/1000)
-const receipt={...binding,result:'pass',evidence:'https://example.org/test',issuedAt:now,expiresAt:now+600,managedConfigVerified:true}
+const receipt={...binding,result:'pass',evidence,issuedAt:now,expiresAt:now+600,managedConfigVerified:true}
 const acceptance=await sign(receipt,keys.privateKey)
 const author={name:'User',email:'user@example.org'}
 const commit={author,committer:author,message:'fix: 修正',verification:{verified:true}}
@@ -22,6 +26,33 @@ test('签名、时效及每项绑定',async()=>{
  for(const k in binding) assert(!await verify(acceptance,keys.publicKey,{...binding,[k]:'changed'}))
  assert(!await verify({...acceptance,payload:acceptance.payload+' '},keys.publicKey,binding))
  for(const t of [now-1,now+600]) assert(!await verify(acceptance,keys.publicKey,binding,t))
+})
+test('主引用解析只认可独立行，叙述可有辅助编号',()=>{
+  assert.deepEqual(primaryReference('背景 #8\n关联 TekalApp/other#9\nRefs #12\n说明 /issues/10','demo'),
+    {source:'demo',issue:12,closes:false})
+  assert.deepEqual(primaryReference('rEfS TekalApp/demo#12','demo'),{source:'demo',issue:12,closes:false})
+  assert.deepEqual(primaryReference('Closes TekalApp/demo#12','demo'),{source:'demo',issue:12,closes:true})
+  for(const body of ['', '正文 Refs #12', 'Refs #0', 'Refs Other/demo#12', 'Refs demo#12',
+    'Refs #12\nRefs #13', 'Refs #12\nCloses #13', 'Closes #12\nCloses #13',
+    'Refs #12\n关联 Fixes #13', 'Refs #12\nCloses https://github.com/TekalApp/demo/issues/13',
+    'Closes #12\nFixes TekalApp/demo#13', 'Refs #12\nFixed https://github.com/TekalApp/demo/issues/13']) {
+    assert.throws(()=>primaryReference(body,'demo'),undefined,body)
+  }
+})
+test('Closes 必须由最终交付签名声明，旧凭据拒绝',async()=>{
+  const complete={...receipt,evidenceDigest,evidenceDescription,finalDelivery}
+  const proof=await sign(complete,keys.privateKey)
+  assert(await verify(proof,keys.publicKey,binding))
+  assert(await verify(acceptance,keys.publicKey,binding)) // Refs keeps the existing receipt contract.
+  for(const field of ['releasePending','deploymentPending','crossRepositoryPending']) {
+    assert(!await verify(await sign({...complete,finalDelivery:{...finalDelivery,[field]:true}},keys.privateKey),keys.publicKey,binding))
+  }
+  for(const bad of [{algorithm:'MD5',digest:evidenceDigest,description:'x'},
+    {algorithm:'SHA-256',digest:'invalid',description:'x'}, {algorithm:'SHA-256',digest:evidenceDigest,description:' '}]) {
+    assert(!await verify(await sign({...complete,finalDelivery:{...finalDelivery,evidence:bad}},keys.privateKey),keys.publicKey,binding))
+  }
+  assert(!await verify(await sign({...complete,evidenceDigest:'e'.repeat(64)},keys.privateKey),keys.publicKey,binding))
+  assert(!await verify(await sign({...receipt,version:'tekal-v2'},keys.privateKey),keys.publicKey,{...binding,version:'tekal-v2'}))
 })
 test('所有风险等级均要求所有者，禁止自动合并',()=>{
  for(const level of ['low','high']){

@@ -1,5 +1,8 @@
-import {files} from './files.ts'
+import {files, mergeManagedFile} from './files.ts'
 import {check} from '../checks/index.ts'
+import {appliesToMain, CHECKS_NAME, desiredRuleset, evaluateRulesets, RULESET_NAME} from './policy.ts'
+
+export {evaluateRulesets} from './policy.ts'
 
 const ORG = 'TekalApp'
 const API = 'https://api.github.com'
@@ -7,8 +10,6 @@ const ISSUE_MARKER = '<!-- tekal-governance:onboarding:v1 -->'
 const PR_MARKER = '<!-- tekal-governance:pull-request:v1 -->'
 const REPORT_START = '<!-- tekal-governance:report -->'
 const REPORT_END = '<!-- /tekal-governance:report -->'
-const RULESET_NAME = 'Tekal main baseline'
-const checksName = 'Tekal governance required checks'
 const sha256 = (value:unknown):value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 const slug = /^[a-z0-9_.-]+$/i
 const encode = (value:unknown) => new TextEncoder().encode(JSON.stringify(value))
@@ -29,20 +30,17 @@ function base64(value:string) {
   for (let i = 0; i < bytes.length; i += 0x8000) result += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
   return btoa(result)
 }
-function sameContent(actual:string, expected:string) {
-  try {
-    const bytes = Uint8Array.from(atob(actual.replace(/\s/g, '')), c => c.charCodeAt(0))
-    const wanted = new TextEncoder().encode(expected)
-    return bytes.length === wanted.length && bytes.every((byte, index) => byte === wanted[index])
-  } catch { return false }
-}
 class GitHubError extends Error {
   status:number
   constructor(status:number) { super('GitHub 请求失败'); this.status = status }
 }
 const M0 = 'M0 组织治理搭建与新仓自动接入'
-type Issue = {milestone?:{number:number,title:string}|null, number:number, state:string, body:string, pull_request?:unknown}
-type Pull = {number:number, state:string, body:string, html_url:string, head:{ref:string, sha:string, repo:{id:number}}, base:{ref:string}}
+type Issue = {milestone?:{number:number,title:string}|null, number:number, state:string, body:string, pull_request?:unknown, user?:{id:number,login:string,type:string}, performed_via_github_app?:{id?:number,slug?:string}|null}
+type Pull = {number:number, state:string, body:string, html_url:string, head:{ref:string, sha:string, repo:{id:number}}, base:{ref:string, sha?:string}}
+export type ReconcileOptions = {
+  governanceAppId?: number
+  resolveReadToken?: (repo: string) => Promise<string>
+}
 type Report = {
   repository:string, repositoryId:number, status:string, issue:number, issueCreated:boolean,
   rootCommit:string|null, ruleset:Record<string, unknown>|null, pullRequest:Record<string, unknown>|null,
@@ -51,31 +49,38 @@ type Report = {
 }
 
 const running = new Set<string>()
-export async function reconcile(repo:string, governanceToken:string, automationToken:string, event:any) {
-  if (event?.pull_request !== undefined) return run(repo, governanceToken, automationToken, event)
+export async function reconcile(repo:string, governanceToken:string, automationToken:string, event:any, options:ReconcileOptions = {}) {
+  if (event?.pull_request !== undefined) return run(repo, governanceToken, automationToken, event, options)
   requireValue(!running.has(repo), '仓库正在接入')
   running.add(repo)
-  try { return await run(repo, governanceToken, automationToken, event) }
+  try { return await run(repo, governanceToken, automationToken, event, options) }
   finally { running.delete(repo) }
 }
 
-async function run(repo:string, governanceToken:string, automationToken:string, event:any) {
+async function run(repo:string, governanceToken:string, automationToken:string, event:any, options:ReconcileOptions) {
   requireValue(validRepo(repo), '仓库短名无效')
   requireValue(typeof governanceToken === 'string' && governanceToken.length > 0, '治理凭据无效')
   requireValue(typeof automationToken === 'string' && automationToken.trim().length > 0 && automationToken !== governanceToken, '自动化凭据无效')
   requireValue(event && typeof event === 'object' && !Array.isArray(event), '事件载荷无效')
+  requireValue(options && typeof options === 'object' && !Array.isArray(options), '选项无效')
+  requireValue(options.governanceAppId === undefined || (typeof options.governanceAppId === 'number' &&
+    Number.isSafeInteger(options.governanceAppId) && options.governanceAppId > 0), '治理 App ID 无效')
+  requireValue(options.resolveReadToken === undefined || typeof options.resolveReadToken === 'function', '只读凭据解析器无效')
   if (event.pull_request !== undefined) {
     requireValue(event.pull_request && typeof event.pull_request === 'object' && !Array.isArray(event.pull_request), 'PR 事件无效')
     const number = event.number ?? event.pull_request.number
     requireValue(Number.isSafeInteger(number) && number > 0, 'PR 编号无效')
-    return check(repo, governanceToken, automationToken, number, event)
+    return options.resolveReadToken
+      ? Reflect.apply(check, undefined, [repo, governanceToken, automationToken, number, event, undefined, options.resolveReadToken])
+      : check(repo, governanceToken, automationToken, number, event)
   }
 
-  async function api(path:string, token = governanceToken, method = 'GET', body?:unknown, allow404 = false):Promise<any> {
+  async function api(path:string, token:string|null = governanceToken, method = 'GET', body?:unknown, allow404 = false):Promise<any> {
+    requireValue(method === 'GET' || token !== null, '匿名请求仅限只读')
     const response = await fetch(API + path, {
       method, redirect: 'error', signal: AbortSignal.timeout(15000),
       headers: {
-        Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json',
+        ...(token === null ? {} : {Authorization: 'Bearer ' + token}), Accept: 'application/vnd.github+json',
         'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'Tekal-Governance',
         'Content-Type': 'application/json'
       },
@@ -143,6 +148,18 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     requireValue(event.organization?.login === ORG, '事件组织不匹配')
   }
 
+  const algorithm = await api(`/repos/${ORG}/${repo}/hash-algorithm`)
+  requireValue(algorithm && typeof algorithm === 'object' && algorithm.hash_algorithm === 'sha256', '无法确认 hash_algorithm=sha256')
+
+  let sharedReadToken:Promise<string | undefined> | undefined
+  async function readShared(path:string) {
+    requireValue(path === '/repos/TekalApp/tekal-gov' || path === '/repos/TekalApp/tekal-gov/issues/1', '跨仓只读路径无效')
+    sharedReadToken ??= options.resolveReadToken?.('tekal-gov')
+    const token = await sharedReadToken
+    requireValue(token === undefined || (typeof token === 'string' && token.trim().length > 0), '限定只读凭据无效')
+    return api(path, token ?? null)
+  }
+
   const managed = files(repo)
   requireValue(managed && typeof managed === 'object' && !Array.isArray(managed), '受管文件无效')
   const managedEntries = Object.entries(managed)
@@ -160,11 +177,25 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     '- [ ] 核对公开、非 fork、非归档及 SHA-256\n- [ ] 空仓签名根提交（如适用）\n' +
     '- [ ] 回读仓库设置与规则集\n- [ ] 创建或复用受管文件 PR\n- [ ] 完成真实正反例验证后再激活必需检查\n'
   const shared = ['tekal-app', '.github', 'tekal-gov'].includes(repo)
+  if (shared) {
+    const identity = await readShared('/repos/TekalApp/tekal-gov')
+    requireValue(identity?.full_name === 'TekalApp/tekal-gov' && identity?.owner?.login === ORG &&
+      identity?.private === false && identity?.visibility === 'public' && identity?.fork === false &&
+      Number.isSafeInteger(identity?.id) && identity.id > 0, '无法核实共享 Issue 仓库身份')
+  }
   const issues = shared ? [] : (await all(`${root}/issues?state=all`)).filter((item:any) =>
     !item.pull_request && (item.state === 'open' || item.state === 'closed')) as Issue[]
-  const matches = issues.filter(issue => typeof issue.body === 'string' && issue.body.includes(ISSUE_MARKER))
+  const matches = issues.filter(item => typeof item.body === 'string' && item.body.includes(ISSUE_MARKER))
   requireValue(matches.length <= 1, '存在重复接入 Issue')
-  let issue:Issue = shared ? await api('/repos/TekalApp/tekal-gov/issues/1') : matches[0]
+  if (!shared && matches.length > 0) {
+    requireValue(options.governanceAppId !== undefined, '缺少可信治理 App ID，无法核实接入 Issue 来源')
+    for (const match of matches) {
+      requireValue(match.performed_via_github_app?.id === options.governanceAppId &&
+        match.user?.type === 'Bot' && Number.isSafeInteger(match.user?.id) && match.user.id > 0 &&
+        typeof match.user?.login === 'string' && match.user.login.endsWith('[bot]'), '接入 Issue 标记来源不可信')
+    }
+  }
+  let issue:Issue = shared ? await readShared('/repos/TekalApp/tekal-gov/issues/1') : matches[0]
   if (shared) requireValue(issue?.number === 1 && !issue.pull_request, '无法确认组织初始化 Issue')
   let issueCreated = false
   if (!shared && (!issue || (issue.state === 'open' && !issue.milestone))) {
@@ -207,12 +238,12 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
 
   async function continueReconcile() {
     const base = await reconcileRepository()
+    const tree = await prepareTree(base.treeSha)
     await reconcileSettings()
     await reconcileRuleset()
-    const tree = await prepareTree(base.treeSha)
     report.managedFiles = tree.changed.length ? tree.changed.map(entry => entry.path) : []
     for (const path of tree.changed.map(entry => entry.path)) addDrift(report, `managed-file:${path}`)
-    if (tree.changed.length) await reconcilePull(base.sha, tree.treeSha)
+    await reconcilePull(base.sha, tree.treeSha, tree.changed.length > 0)
     report.status = report.drift.length || report.omittedDrift ? 'needs-review' : 'pending-live-validation'
   }
 
@@ -252,7 +283,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
   }
 
   async function reconcileSettings() {
-    const desired = {allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: false, allow_auto_merge: false}
+    const desired = {allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: false}
     const matches = (data:any) => Object.entries(desired).every(([k,v]) => data?.[k] === v)
     const security = {secret_scanning:{status:'enabled'}, secret_scanning_push_protection:{status:'enabled'}}
     const secure = (data:any) => Object.keys(security).every(k => data?.security_and_analysis?.[k]?.status === 'enabled')
@@ -277,57 +308,6 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     requireValue(status?.enabled === true && status.paused === false, 'Dependabot 安全更新未生效')
   }
 
-  function appliesToMain(ruleset:any) {
-    const include = ruleset?.conditions?.ref_name?.include
-    return ruleset?.target === 'branch' && Array.isArray(include) &&
-      include.some((ref:unknown) => typeof ref === 'string' && ['main', 'refs/heads/main', '~DEFAULT_BRANCH', '*'].includes(ref))
-  }
-  function desiredRuleset() {
-    return {
-      name: RULESET_NAME, target: 'branch', enforcement: 'active', bypass_actors: [],
-      conditions: {ref_name: {include: ['refs/heads/main'], exclude: []}},
-      rules: [
-        {type: 'deletion'}, {type: 'non_fast_forward'}, {type: 'required_linear_history'},
-        {type: 'pull_request', parameters: {
-          required_approving_review_count: 0, dismiss_stale_reviews_on_push: true,
-          require_code_owner_review: false, require_last_push_approval: false,
-          required_review_thread_resolution: true, allowed_merge_methods: ['squash']
-        }},
-        {type: 'required_signatures'}
-      ]
-    }
-  }
-  function rulesetMatches(actual:any, id:number) {
-    const wanted = desiredRuleset()
-    return actual?.id === id && actual.name === wanted.name && actual.target === wanted.target && actual.enforcement === 'active' &&
-      ['include','exclude'].every(k => JSON.stringify(actual.conditions?.ref_name?.[k]) ===
-        JSON.stringify(wanted.conditions.ref_name[k as 'include'|'exclude'])) &&
-      Array.isArray(actual.rules) && actual.rules.length === wanted.rules.length &&
-      wanted.rules.every(rule => actual.rules.some((item:any) => item.type === rule.type &&
-        Object.entries(rule.parameters ?? {}).every(([key,value]) =>
-          JSON.stringify(item.parameters?.[key]) === JSON.stringify(value)))) &&
-      Array.isArray(actual.bypass_actors) && actual.bypass_actors.length === 0
-  }
-  async function matchesChecks(rule:any) {
-    // Trust deployment configuration only, never the webhook or the rule itself.
-    const raw = typeof process === 'undefined'
-      ? ((await import('cloudflare:workers')).env as {GOV_ID?:string}).GOV_ID
-      : process.env.TEKAL_GOVERNANCE_APP_ID
-    if (!raw || !/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw))) return false
-    const ref = rule.conditions?.ref_name
-    const check = rule.rules?.[0]
-    const params = check?.parameters
-    const required = params?.required_status_checks
-    return rule.name === checksName && rule.source_type === 'Repository' && rule.source === repository.full_name &&
-      rule.target === 'branch' && rule.enforcement === 'active' &&
-      Array.isArray(rule.bypass_actors) && !rule.bypass_actors.length &&
-      JSON.stringify(ref?.include) === '["refs/heads/main"]' && JSON.stringify(ref.exclude) === '[]' &&
-      Array.isArray(rule.rules) && rule.rules.length === 1 && check?.type === 'required_status_checks' &&
-      params?.strict_required_status_checks_policy === true &&
-      (params.do_not_enforce_on_create === undefined || params.do_not_enforce_on_create === false) &&
-      Array.isArray(required) && required.length === 1 &&
-      required[0]?.context === 'tekal/governance' && required[0].integration_id === Number(raw)
-  }
   async function reconcileRuleset() {
     const rulesets = []
     for (const summary of await all(root + '/rulesets')) {
@@ -337,28 +317,24 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       requireValue(detail?.id === summary.id && Array.isArray(detail.conditions?.ref_name?.include), '规则集详情缺失')
       rulesets.push({...detail, source:detail.source ?? summary.source, source_type:detail.source_type ?? summary.source_type})
     }
-    const existing = rulesets.filter(rule => appliesToMain(rule) || rule.name === checksName)
+    const evaluation = evaluateRulesets(rulesets, repo, options.governanceAppId)
+    const existing = rulesets.filter(rule => appliesToMain(rule) || rule.name === RULESET_NAME || rule.name === CHECKS_NAME)
     const named = rulesets.find((item:any) => item.name === RULESET_NAME)
     if (existing.length) {
-      const actual = named && existing.some((item:any) => item.id === named.id)
-        ? named : existing[0]
-      const extra = existing.filter(rule => rule !== named)
-      const verified = !!named && actual === named && rulesetMatches(actual, named.id) &&
-        (extra.length === 0 || (extra.length === 1 && await matchesChecks(extra[0])))
+      const actual = named ?? existing[0]
+      const verified = evaluation.status === 'compliant'
       report.ruleset = {status: verified ? 'existing-and-verified' : 'existing-protection-preserved', id: actual.id,
         rules: Array.isArray(actual.rules) ? actual.rules.map((rule:any) => rule.type) : []}
-      if (!verified) addDrift(report, 'existing-main-protection-not-managed')
-      return
-    }
-    if (named) {
-      report.ruleset = {status: 'existing-inactive-preserved', id: named.id}
-      addDrift(report, 'managed-ruleset-not-active')
+      if (evaluation.status !== 'compliant' && !evaluation.drift.includes('existing-main-protection-not-managed')) {
+        addDrift(report, 'existing-main-protection-not-managed')
+      }
+      for (const value of evaluation.drift) addDrift(report, value)
       return
     }
     const created = await api(`${root}/rulesets`, governanceToken, 'POST', desiredRuleset())
     requireValue(Number.isSafeInteger(created?.id) && created.id > 0, '规则集创建响应无效')
     const actual = await api(`${root}/rulesets/${created.id}`)
-    const verified = rulesetMatches(actual, created.id)
+    const verified = evaluateRulesets([actual], repo, options.governanceAppId).status === 'compliant'
     report.ruleset = {status: verified ? 'created-and-verified' : 'created-needs-review', id: created.id,
       rules: Array.isArray(actual?.rules) ? actual.rules.map((rule:any) => rule.type) : []}
     if (!verified) addDrift(report, 'ruleset-readback-mismatch')
@@ -372,8 +348,9 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       requireValue(typeof entry.path === 'string' && !existing.has(entry.path), '基础文件树无效')
       existing.set(entry.path, entry)
     }
-    const changed:any[] = []
-    for (const [path, content] of managedEntries) {
+    const pending:{path:string, mode:string, content:string}[] = []
+    for (const [path, desiredContent] of managedEntries) {
+      let content = desiredContent
       const previous = existing.get(path)
       let mode = '100644'
       if (previous) {
@@ -382,11 +359,23 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
         requireValue(sha256(previous.sha), '基础 Blob 不是 SHA-256')
         const blob = await api(`${root}/git/blobs/${previous.sha}`, automationToken)
         requireValue(blob?.sha === previous.sha && typeof blob.content === 'string', '基础 Blob 读取失败')
-        if (sameContent(blob.content, content)) continue
+        let current:string
+        try { current = new TextDecoder('utf-8', {fatal: true, ignoreBOM: false}).decode(Uint8Array.from(atob(blob.content.replace(/\s/g, '')), c => c.charCodeAt(0))) }
+        catch { throw Error('基础 Blob 不是有效 UTF-8') }
+        const merged = mergeManagedFile(repo, path, current)
+        requireValue(merged && ['unchanged', 'create', 'update', 'conflict'].includes(merged.status), '受管文件合并结果无效')
+        if (merged.status === 'conflict') throw Error(`受管文件冲突：${path}${merged.reason ? '（' + merged.reason + '）' : ''}`)
+        if (merged.status === 'unchanged') continue
+        requireValue(typeof merged.content === 'string', '受管文件合并内容无效')
+        content = merged.content
       }
-      const blob = await api(`${root}/git/blobs`, automationToken, 'POST', {content: base64(content), encoding: 'base64'})
+      pending.push({path, mode, content})
+    }
+    const changed:any[] = []
+    for (const item of pending) {
+      const blob = await api(`${root}/git/blobs`, automationToken, 'POST', {content: base64(item.content), encoding: 'base64'})
       requireValue(sha256(blob?.sha), 'Blob 算法不是 SHA-256')
-      changed.push({path, mode, type: 'blob', sha: blob.sha})
+      changed.push({path: item.path, mode: item.mode, type: 'blob', sha: blob.sha})
     }
     if (!changed.length) return {treeSha: baseTree, changed}
     const tree = await api(`${root}/git/trees`, automationToken, 'POST', {base_tree: baseTree, tree: changed})
@@ -394,7 +383,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     return {treeSha: tree.sha as string, changed}
   }
 
-  async function reconcilePull(baseSha:string, treeSha:string) {
+  async function reconcilePull(baseSha:string, treeSha:string, changed:boolean) {
     const branchHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', encode([baseSha, treeSha]))),
       byte => byte.toString(16).padStart(2, '0')).join('')
     const branch = `tekal/governance-${branchHash.slice(0, 16)}`
@@ -403,9 +392,10 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     const managedPulls = open.filter(pull => typeof pull.body === 'string' && pull.body.includes(PR_MARKER))
     if (managedPulls.length) {
       requireValue(managedPulls.length === 1, '存在重复受管 PR')
-      await reusePull(managedPulls[0], branch, baseSha, treeSha)
+      await reusePull(managedPulls[0], baseSha, treeSha, changed)
       return
     }
+    if (!changed) return
 
     let ref = await api(`${root}/git/ref/heads/${branch}`, automationToken, 'GET', undefined, true)
     let head:string
@@ -432,7 +422,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     const racedManaged = raced.filter(pull => typeof pull.body === 'string' && pull.body.includes(PR_MARKER))
     if (racedManaged.length) {
       requireValue(racedManaged.length === 1, '存在重复受管 PR')
-      await reusePull(racedManaged[0], branch, baseSha, treeSha, head)
+      await reusePull(racedManaged[0], baseSha, treeSha, true)
       return
     }
     let pull:Pull
@@ -445,20 +435,26 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       const retry = (await all(`${root}/pulls?state=open&base=main`, automationToken)) as Pull[]
       const found = retry.find(item => typeof item.body === 'string' && item.body.includes(PR_MARKER))
       requireValue(found, 'PR 创建冲突且无法复用')
-      await reusePull(found, branch, baseSha, treeSha, head)
+      await reusePull(found, baseSha, treeSha)
       return
     }
     await recordPull(pull, branch, head)
   }
 
-  async function reusePull(pull:Pull, branch:string, baseSha:string, treeSha:string, expectedHead?:string) {
-    requireValue(pull.state === 'open' && pull.base?.ref === 'main' && pull.head?.ref === branch &&
-      pull.head?.repo?.id === repository.id && sha256(pull.head?.sha) &&
-      (!expectedHead || pull.head.sha === expectedHead), '已有受管 PR 与目标不一致')
+  async function reusePull(pull:Pull, baseSha:string, treeSha:string, changed = true) {
+    requireValue(pull.state === 'open' && pull.base?.ref === 'main' &&
+      typeof pull.head?.ref === 'string' && /^tekal\/governance-[a-f0-9]{16}$/.test(pull.head.ref) &&
+      pull.head?.repo?.id === repository.id && sha256(pull.head?.sha), '已有受管 PR 与目标不一致')
     const commit = await api(`${root}/git/commits/${pull.head.sha}`, automationToken)
-    requireValue(commit?.sha === pull.head.sha && commit.tree?.sha === treeSha &&
-      commit.parents?.length === 1 && commit.parents[0]?.sha === baseSha &&
-      commit.verification?.verified === true, '已有受管 PR 提交与目标不一致')
+    requireValue(commit?.sha === pull.head.sha && sha256(commit.tree?.sha) &&
+      Array.isArray(commit.parents) && commit.parents.length === 1 && sha256(commit.parents[0]?.sha) &&
+      commit.verification?.verified === true, '已有受管 PR 提交签名或内容无效')
+    if ((changed && commit.tree.sha !== treeSha) || commit.parents[0].sha !== baseSha || pull.base.sha !== baseSha) {
+      report.pullRequest = {number: pull.number, url: pull.html_url, state: 'needs-rebase', head: pull.head.sha,
+        base: commit.parents[0].sha, recovery: '保留已有 PR 和分支；人工审查并快进更新分支后再重试，禁止强推'}
+      addDrift(report, `existing-pull-base-or-tree-changed:${pull.number}`)
+      return
+    }
     report.pullRequest = {number: pull.number, url: pull.html_url, state: 'existing', head: pull.head.sha}
   }
   async function recordPull(pull:Pull, branch:string, head:string) {

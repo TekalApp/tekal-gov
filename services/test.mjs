@@ -1,14 +1,14 @@
 import {registerHooks} from 'node:module'
 import {database} from './fixture.mjs'
-import {ledger} from './revocations.ts'
 import {generateKeyPairSync,createHmac,randomUUID} from 'node:crypto'
 import assert from 'node:assert/strict'
 const real=process.argv.includes("--real")
 if(!real) registerHooks({resolve(spec,ctx,next){
-  if(spec==='../packages/core/index.ts') return {shortCircuit:true,url:'data:text/javascript,export const reconcile=(...args)=>globalThis.calls.push(args)'}
+  if(spec==='../packages/core/index.ts') return {shortCircuit:true,url:'data:text/javascript,export const reconcile=async(...args)=>{globalThis.calls.push(args);if(globalThis.reconcileGate)await globalThis.reconcileGate}'}
   return next(spec,ctx)
 }})
 globalThis.calls=[]
+const {ledger}=await import('./revocations.ts')
 const worker=(await import('./index.ts')).default
 const pem=()=>generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({format:'pem',type:'pkcs8'})
 const jobs=[], delays=[], grants=[], outcomes=[]
@@ -30,7 +30,11 @@ assert.equal(await post({...payload,installation:{id:22}}),403)
 assert.equal(await post({...payload,sender:{id:9}}),204)
 assert.equal(await post({...payload,repository:{...repository,private:true}}),204)
 assert.equal(jobs.length,0)
-assert.equal(await post({...payload,extra:'x'.repeat(131072)}),413)
+assert.equal(await post({...payload,extra:'x'.repeat(1024*1024)}),413)
+assert.equal(await post({...payload,extra:'x'.repeat(200*1024),secret:'must-not-enter-queue'}),202)
+assert.equal(JSON.parse(jobs[0].raw).secret,undefined)
+assert.deepEqual(Object.keys(JSON.parse(jobs[0].raw)).sort(),['organization','repository'])
+jobs.length=0
 assert.equal(await post(payload),202)
 const original=env.EVENTS.send
 env.EVENTS.send=async()=>{throw Error()}
@@ -51,8 +55,11 @@ globalThis.fetch=async(url,opts)=>{
  if(real && url.includes('/repos/TekalApp/demo')){
    const path=new URL(url).pathname.slice('/repos/TekalApp/demo'.length)
    if(!path)return Response.json(repository)
+   if(path==='/hash-algorithm' && opts.method==='GET')return Response.json({hash_algorithm:'sha256'})
    if(path==='/issues' && opts.method==='GET')return Response.json([])
-   if(path==='/issues'){created=JSON.parse(opts.body);return Response.json({...created,number:1})}
+   if(path==='/milestones' && opts.method==='GET')return Response.json([])
+    if(path==='/milestones')return Response.json({...JSON.parse(opts.body),number:1,state:'open'})
+    if(path==='/issues'){created=JSON.parse(opts.body);return Response.json({...created,number:1,milestone:{number:1}})}
    if(path==='/git/ref/heads/main')return new Response(null,{status:404})
    if(path==='/contents/README.md' && opts.method==='PUT' && opts.headers.Authorization==='Bearer 22')tree=true
    return new Response(null,{status:503})
@@ -79,7 +86,7 @@ globalThis.fetch=async(url,opts)=>{
    return Response.json({token:String(id)})
  }
  if(url.includes('/installation/repositories'))return Response.json({repositories:[repository]})
- if(url.endsWith('/repositories/5'))return Response.json({...repository,name:real?'demo':'renamed',full_name:real?'TekalApp/demo':'TekalApp/renamed',private:privateNow})
+ if(url.endsWith('/repositories/5'))return Response.json({...repository,name:real||globalThis.readRepoCurrent?'demo':'renamed',full_name:real||globalThis.readRepoCurrent?'TekalApp/demo':'TekalApp/renamed',private:privateNow})
  return Response.json({id,account,app_id:id/11,repository_selection:'all'})
 }
 async function run(body){
@@ -107,12 +114,53 @@ assert.deepEqual(grants.slice(0,4),Array(2).fill([
  {metadata:'read',pull_requests:'read',contents:'read',issues:'write',administration:'write'},
  {metadata:'read',contents:'write',pull_requests:'write'}
 ]).flat())
-assert.deepEqual(calls,[['renamed','11','22',{}],['renamed','11','22',{}]])
+assert.equal(calls.length,2)
+assert.deepEqual(calls.map(c=>c.slice(0,4)),[['renamed','11','22',{}],['renamed','11','22',{}]])
+for(const call of calls){assert.equal(call[4].governanceAppId,1);assert.equal(typeof call[4].resolveReadToken,'function')}
+// Cross-repository reads use a separately scoped, read-only installation token.
+const resolveRead=calls[0][4].resolveReadToken
+globalThis.readRepoCurrent=true
+assert.equal(await resolveRead('demo'),'11')
+assert.equal(await resolveRead('TekalApp/demo'),'11')
+assert.deepEqual(grants.at(-1),{metadata:'read',issues:'read',pull_requests:'read'})
+await assert.rejects(resolveRead('../demo'))
+await assert.rejects(resolveRead('OtherOrg/demo'))
+await assert.rejects(resolveRead('TekalApp/../demo'))
+await assert.rejects(resolveRead('missing'))
+privateNow=true
+await assert.rejects(resolveRead('demo'))
+privateNow=false
+repository.archived=true
+await assert.rejects(resolveRead('demo'))
+repository.archived=false
+globalThis.readRepoCurrent=false
+
+// A second instance cannot enter reconciliation while the lease is held.
+let release
+globalThis.reconcileGate=new Promise(r=>{release=r})
+assert.equal(await post(payload),202)
+assert.equal(await post(payload),202)
+const leased=jobs.at(-2), contended=jobs.at(-1)
+const beforeLease=calls.length
+const leaseFirst=run(leased)
+while(calls.length===beforeLease) await new Promise(r=>setImmediate(r))
+assert.equal(await run(contended),'retry')
+await env.DB.prepare("UPDATE repository_leases SET owner='newer' WHERE repository_id=5").bind().run()
+release()
+assert.equal(await leaseFirst,'ack')
+globalThis.reconcileGate=undefined
+assert.equal(env.DB.prepare('SELECT owner FROM repository_leases WHERE repository_id=5').bind().first('owner'),'newer')
+await env.DB.prepare('DELETE FROM repository_leases WHERE repository_id=5').bind().run()
+// Expired ownership is recoverable, and release cannot delete a newer owner.
+await env.DB.prepare('INSERT INTO repository_leases VALUES(5,?,?)').bind('expired',1).run()
+assert.equal(await run(contended),'ack')
+assert.equal(env.DB.prepare('SELECT owner FROM repository_leases WHERE repository_id=5').bind().first('owner'),null)
+
 privateNow=true
 assert.equal(await post(payload),202)
 assert.equal(await run(jobs.at(-1)),'ack')
-assert.equal(autoTokens,2)
-assert.equal(calls.length,2)
+assert.equal(autoTokens,4)
+assert.equal(calls.length,4)
 privateNow=false
 const stored=ledger(env.DB,5,1)
 const revoke=(action,at,id=55)=>({...payload,action,issue:{number:1,pull_request:{}},
@@ -141,9 +189,6 @@ fail=false
 assert.equal(await run(retry),'ack')
 assert.equal(await stored(5,1,0),40)
 assert.match(jobs.at(-1).id,/:pr:1:/)
-const timers=[]
-const timer=globalThis.setTimeout
-globalThis.setTimeout=(cb,ms)=>{timers.push(ms);cb()}
 assert.equal(await run(jobs[1]),'ack')
 assert.deepEqual(grants.at(-1),{metadata:'read',pull_requests:'read'})
 assert.equal(jobs.filter(j=>j.id.includes(':pr:')&&j.id.endsWith(':c1020000')).length,25)
@@ -164,8 +209,17 @@ for(const action of ['created','edited','deleted']){
  assert.equal(delays.at(-1),10)
  assert.equal(await run(jobs.at(-1)),'ack')
 }
-assert.deepEqual(outcomes,Array(4).fill('failure'))
-assert.deepEqual(timers,Array(4).fill(20000))
+// Distinct critical deliveries in the same 10-second window must both run.
+const sameWindow=[]
+for(let i=0;i<2;i++){
+  assert.equal(await post({...comment,action:'created'},true,'issue_comment'),202)
+  sameWindow.push(jobs.at(-1))
+}
+assert.notEqual(sameWindow[0].id,sameWindow[1].id)
+assert.equal(await run(sameWindow[0]),'ack')
+assert.equal(await run(sameWindow[1]),'ack')
+assert.equal(await run(sameWindow[1]),'ack')
+assert.deepEqual(outcomes,Array(6).fill('failure'))
 const issue={...payload,action:'reopened',issue:{number:42}}
 assert.equal(await post({...payload,action:'blocking_added'},true,'issue_dependencies'),202)
 assert.match(jobs.at(-1).id,/:impact:/)
@@ -178,9 +232,8 @@ assert.equal(await run(impact),'ack')
 assert.match(jobs.at(-1).id,/:scan:1:i/)
 assert.equal(await run(jobs.at(-1)),'ack')
 assert.equal(await run(jobs.find(j=>j.id.includes(':pr:1:i'))),'ack')
-assert.equal(outcomes.length,5)
-assert.equal(autoTokens,2)
-assert.equal(calls.length,2)
-globalThis.setTimeout=timer
+assert.equal(outcomes.length,7)
+assert.equal(autoTokens,4)
+assert.equal(calls.length,4)
 Date.now=now
 console.log('PASS')

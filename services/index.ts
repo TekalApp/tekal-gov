@@ -22,6 +22,14 @@ const matches = (n:unknown,id:string) => Number.isSafeInteger(n) && Number(n)>0 
 const publicRepo = (r:any,e:Env) => r?.private===false && r.visibility==="public"
   && matches(r.owner?.id,e.ORG_ID) && r.owner.login==="TekalApp"
   && Number.isSafeInteger(r.id) && r.id>0 && /^[\w.-]+$/.test(r.name)
+const maxRequestBytes=1024*1024
+// Keep only public routing fields; comments, bodies and credentials never enter Queues.
+const repositoryProjection=(r:any)=>({id:r.id,name:r.name,full_name:r.full_name,
+  owner:{id:r.owner?.id,login:r.owner?.login},private:r.private,visibility:r.visibility,
+  fork:r.fork,archived:r.archived,disabled:r.disabled,size:r.size,default_branch:r.default_branch})
+const criticalPR=(p:any)=>Boolean(p.comment || p.changes?.body ||
+  [p.comment?.body,p.changes?.body?.from].some(v=>typeof v==="string" &&
+    (/^\/tekal (?:approve|receipt|revoke)(?: |$)/.test(v))))
 
 async function jwt(id:string,pem:string) {
   const der = pem.replace(/-----[\w ]+-----|\s/g,"")
@@ -94,10 +102,10 @@ async function receive(req:Request,e:Env) {
   const sig=req.headers.get("x-hub-signature-256")||""
   const delivery=req.headers.get("x-github-delivery")||""
   if (!e.WEBHOOK_SECRET || !/^sha256=[a-f0-9]{64}$/.test(sig) || !/^[\da-f-]{36}$/i.test(delivery)) return reply(403)
-  if (Number(req.headers.get("content-length"))>127*1024) return reply(413)
+  if (Number(req.headers.get("content-length"))>maxRequestBytes) return reply(413)
   const reader=req.body?.getReader()
   if (!reader) return reply(400)
-  const buffer=new Uint8Array(127*1024)
+  const buffer=new Uint8Array(maxRequestBytes)
   let size=0
   for (;;) {
     const {done,value}=await reader.read()
@@ -133,8 +141,9 @@ async function receive(req:Request,e:Env) {
         user:{id:user.id,type:user.type,login:user.login}}}
       return reply(await enqueue(e,{id:repo+":revoke:"+pr+":"+delivery,repo,raw:JSON.stringify(retry)})?202:413)
     }
-    // Coalesce only before the delayed read, never reuse a check from before a revocation.
-    return reply(await enqueue(e,{id:repo+":pr:"+pr+":"+Math.floor(Date.now()/10000),repo,raw:"{}"},10)?202:413)
+    // Critical events keep their delivery identity even inside one coalescing window.
+    const window=criticalPR(p)?delivery:Math.floor(Date.now()/10000)
+    return reply(await enqueue(e,{id:repo+":pr:"+pr+":"+window,repo,raw:"{}"},10)?202:413)
   }
   if (req.headers.get("x-github-event")==="issue_dependencies" || p.issue || p.blocked_issue || p.blocking_issue || p.dependency || p.action==="blocked_by_added" || p.action==="blocked_by_removed") {
     if (p.comment) return reply(204)
@@ -144,7 +153,9 @@ async function receive(req:Request,e:Env) {
   if (req.headers.get("x-github-event")!=="repository" ||
       !["created","publicized","unarchived","transferred","renamed"].includes(p.action)) return reply(204)
   if (e.BOT_IDS.split(",").some(id=>matches(p.sender?.id,id.trim()))) return reply(204)
-  return reply(await enqueue(e,{id:repo+":"+delivery,repo,raw})?202:413)
+  const projection=JSON.stringify({repository:repositoryProjection(p.repository),
+    organization:{id:p.organization.id,login:p.organization.login}})
+  return reply(await enqueue(e,{id:repo+":"+delivery,repo,raw:projection})?202:413)
 }
 
 const sql=(e:Env,q:string,...args:unknown[])=>e.DB.prepare(q).bind(...args).run()
@@ -153,6 +164,25 @@ const listAccess={metadata:"read",pull_requests:"read"}
 const automationAccess={metadata:"read",contents:"write",pull_requests:"write"}
 const governanceAccess={...listAccess,contents:"read",issues:"write",administration:"write"}
 const checkAccess={...listAccess,issues:"read",members:"read",checks:"write"}
+const issueReadAccess={metadata:"read",issues:"read",pull_requests:"read"}
+async function resolveReadToken(e:Env,repo:string):Promise<string> {
+  const short=repo.startsWith("TekalApp/")?repo.slice("TekalApp/".length):repo
+  if(!/^[\w.-]+$/.test(short) || short==="." || short==="..") throw Error("read repository")
+  const auth=await token(e,"GOV")
+  let found:any
+  for(let page=1;!found;page++) {
+    const {repositories}=await api("/installation/repositories?per_page=100&page="+page,auth)
+    if(!Array.isArray(repositories) || repositories.length>100) throw Error("repository page")
+    found=repositories.find(r=>r?.name===short && r?.full_name==="TekalApp/"+short)
+    if(repositories.length<100) break
+  }
+  if(!found || !publicRepo(found,e) || found.fork || found.archived || found.disabled) throw Error("read repository")
+  const read=await token(e,"GOV",found.id,issueReadAccess)
+  const current=await api("/repositories/"+found.id,read)
+  if(current.id!==found.id || current.full_name!=="TekalApp/"+short || !publicRepo(current,e)
+      || current.fork || current.archived || current.disabled) throw Error("read repository changed")
+  return read
+}
 async function inventory(e:Env,cycle:string,baseline=false) {
   const auth=await token(e,"GOV")
   for(let page=1;;page++) {
@@ -183,17 +213,23 @@ async function refresh(e:Env,j:Job,current:any,gov:string) {
   if(kind==="pr"){
     const n=Number(value)
     if(!Number.isSafeInteger(n)||n<1) throw Error("PR")
-    try {
-      const p=await api(root+"/"+n,gov)
-      if(p.base?.repo?.id!==j.repo || p.number!==n) throw Error("target")
-      if(p.state==="open") await check(current.name,gov,"",n,{},ledger(e.DB,j.repo,n))
-    } finally {
-      // max_concurrency=1. Space expensive evidence reads even after failure.
-      await new Promise(resolve=>setTimeout(resolve,20000))
-    }
+    const p=await api(root+"/"+n,gov)
+    if(p.base?.repo?.id!==j.repo || p.number!==n) throw Error("target")
+    if(p.state==="open") await check(current.name,gov,"",n,{},ledger(e.DB,j.repo,n),
+      repo=>resolveReadToken(e,repo))
   }
 }
 
+async function acquireLease(e:Env,repo:number,owner:string) {
+  const now=Math.floor(Date.now()/1000)
+  const result=await sql(e,`INSERT INTO repository_leases(repository_id,owner,expires_at) VALUES(?,?,?)
+    ON CONFLICT(repository_id) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at
+    WHERE repository_leases.expires_at<=?`,repo,owner,now+600,now)
+  return result.meta.changes===1
+}
+async function releaseLease(e:Env,repo:number,owner:string) {
+  await sql(e,"DELETE FROM repository_leases WHERE repository_id=? AND owner=?",repo,owner)
+}
 async function processJob(e:Env,j:Job) {
   const proof=Uint8Array.from(atob(j.proof),c=>c.charCodeAt(0))
   if (!Number.isSafeInteger(j.repo) || j.repo<1 ||
@@ -229,9 +265,16 @@ async function processJob(e:Env,j:Job) {
         const task=mode===kind?j:{...j,id:j.repo+":"+mode+":"+(legacyPR??Math.floor(Date.now()/60000))}
         await refresh(e,task,current,gov)
       } else {
-        const auto=await token(e,"AUTO",j.repo)
-        const stale=event.repository && event.repository.full_name!==current.full_name
-        await reconcile(current.name,gov,auto,stale?{}:event)
+        const owner=crypto.randomUUID()
+        if(!await acquireLease(e,j.repo,owner)) throw Error("repository lease busy")
+        try {
+          const auto=await token(e,"AUTO",j.repo)
+          const stale=event.repository && event.repository.full_name!==current.full_name
+          await reconcile(current.name,gov,auto,stale?{}:event,{
+            governanceAppId:Number(e.GOV_ID),resolveReadToken:repo=>resolveReadToken(e,repo)})
+        } finally {
+          await releaseLease(e,j.repo,owner)
+        }
       }
     }
     await sql(e,"UPDATE deliveries SET state='done',updated=unixepoch() WHERE id=?",j.id)

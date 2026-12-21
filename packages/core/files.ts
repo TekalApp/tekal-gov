@@ -38,6 +38,100 @@ const toolEntry = (name:string,tool:string) => `# ${tool} 治理入口
 禁止 Claude 作为作者、提交者、共同贡献者，或添加到提交与 PR 的自动署名。不得读取或输出凭据，不得伪造签名、批准或验收。未固定完整治理提交 SHA 时，不执行远端治理脚本。
 `
 
+export type ManagedFileMerge = {
+  status:'unchanged'|'create'|'update'|'conflict'
+  content?:string
+  reason?:string
+}
+
+const conflict = (reason:string):ManagedFileMerge => ({status:'conflict',reason})
+const isObject = (value:unknown):value is Record<string,unknown> =>
+  typeof value==='object' && value!==null && !Array.isArray(value)
+
+function mergeSettings(current:string, desired:string):ManagedFileMerge {
+  let actual:unknown
+  let wanted:unknown
+  try {
+    actual=JSON.parse(current)
+    wanted=JSON.parse(desired)
+  } catch { return conflict('invalid-json') }
+  if(!isObject(actual) || !isObject(wanted) || !isObject(wanted.attribution)) return conflict('invalid-settings')
+  const attribution=actual.attribution
+  if(attribution!==undefined && !isObject(attribution)) return conflict('invalid-attribution')
+  if(Object.entries(wanted.attribution).some(([key,value])=>attribution?.[key]!==undefined && typeof attribution[key]!==typeof value)) {
+    return conflict('invalid-attribution-value')
+  }
+  const merged={...actual,attribution:{...attribution,...wanted.attribution}}
+  if(JSON.stringify(actual)===JSON.stringify(merged)) return {status:'unchanged'}
+  const content=JSON.stringify(merged,null,2)+'\n'
+  return content===current ? {status:'unchanged'} : {status:'update',content}
+}
+
+function mergeGitignore(current:string):ManagedFileMerge {
+  const lines=current.split(/\r?\n/)
+  const ignores=['/staging/*','staging/*','/staging/**','staging/**']
+  const negations=['!/staging/README.md','!staging/README.md']
+  const ignoreIndex=lines.findLastIndex(line=>ignores.includes(line.trim()))
+  const negationIndex=lines.findLastIndex(line=>negations.includes(line.trim()))
+  if(ignoreIndex>=0 && negationIndex>ignoreIndex) return {status:'unchanged'}
+  const newline=current.includes('\r\n') ? '\r\n' : '\n'
+  const additions:string[]=[]
+  if(ignoreIndex<0) additions.push('/staging/*')
+  additions.push('!/staging/README.md')
+  const prefix=current.length && !current.endsWith('\n') ? newline : ''
+  return {status:'update',content:current+prefix+additions.join(newline)+newline}
+}
+
+function mergeMarkdown(current:string, desired:string, path:string):ManagedFileMerge {
+  if(current===desired) return {status:'unchanged'}
+  const blocks=desired.split('\n\n')
+  const known=['.github','tekal-app','tekal-gov'].flatMap(name=>files(name)[path].split('\n\n'))
+  const normalize=(text:string)=>text.replace(/TekalApp\/[a-z0-9_.-]+/gi,'TekalApp/<repo>')
+  const spans:{start:number,end:number,text:string}[]=[]
+  let offset=0
+  for(const block of blocks) {
+    let matched:{index:number,text:string}|undefined
+    for(const candidate of [block,...known.filter(text=>normalize(text)===normalize(block))]) {
+      let index=current.indexOf(candidate,offset)
+      while(index>=0 && (index>0 && current[index-1]!=='\n' || index+candidate.length<current.length && current[index+candidate.length]!=='\n')) {
+        index=current.indexOf(candidate,index+1)
+      }
+      if(index>=0 && current.lastIndexOf(candidate)===index) {
+        matched={index,text:candidate}
+        break
+      }
+    }
+    if(!matched) return conflict('unrecognized-managed-block')
+    spans.push({start:matched.index,end:matched.index+matched.text.length,text:block})
+    offset=matched.index+matched.text.length
+  }
+  let content=''
+  offset=0
+  for(const span of spans) {
+    content+=current.slice(offset,span.start)+span.text
+    offset=span.end
+  }
+  content+=current.slice(offset)
+  return content===current ? {status:'unchanged'} : {status:'update',content}
+}
+
+/**
+ * Merge one managed file without I/O. Unknown or modified managed content is
+ * reported as a conflict; custom content outside recognized blocks is preserved.
+ */
+export function mergeManagedFile(repo:string,path:string,current:string|null):ManagedFileMerge {
+  const name=repository(repo)
+  if(typeof path!=='string') return conflict('invalid-managed-path')
+  const managed=files(name.slice('TekalApp/'.length))
+  if(!Object.hasOwn(managed,path)) return conflict('unknown-managed-path')
+  const desired=managed[path]
+  if(current===null) return {status:'create',content:desired}
+  if(typeof current!=='string') return conflict('invalid-current-content')
+  if(path==='.gitignore') return mergeGitignore(current)
+  if(path==='.claude/settings.json') return mergeSettings(current,desired)
+  return mergeMarkdown(current,desired,path)
+}
+
 /** Return repository-relative governance files without filesystem or runtime dependencies. */
 export function files(repo:string):Record<string,string> {
   const name = repository(repo)
