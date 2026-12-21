@@ -271,7 +271,9 @@ async function processJob(e:Env,j:Job) {
           const auto=await token(e,"AUTO",j.repo)
           const stale=event.repository && event.repository.full_name!==current.full_name
           await reconcile(current.name,gov,auto,stale?{}:event,{
-            governanceAppId:Number(e.GOV_ID),resolveReadToken:repo=>resolveReadToken(e,repo)})
+            governanceAppId:Number(e.GOV_ID),
+            governanceBotId:Number(e.BOT_IDS.split(",")[0]),
+            resolveReadToken:repo=>resolveReadToken(e,repo)})
         } finally {
           await releaseLease(e,j.repo,owner)
         }

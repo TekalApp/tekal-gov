@@ -44,6 +44,22 @@ export function appliesToMain(value: unknown): boolean {
   return record(refName) && includesMain(refName.include)
 }
 
+function pullRequestParamsMatch(actual: unknown, expected: Record<string, unknown>): boolean {
+  if (!record(actual)) return false
+  for (const [key, value] of Object.entries(expected)) {
+    if (!Object.hasOwn(actual, key) || !equal(actual[key], value)) return false
+  }
+  for (const key of Object.keys(actual)) {
+    if (Object.hasOwn(expected, key)) continue
+    // Allow GitHub's read-back defaults without accepting tightened/unknown settings.
+    if (key === 'required_reviewers' && equal(actual[key], [])) continue
+    if (key === 'dismissal_restriction' && equal(actual[key], {enabled: false, allowed_actors: []})) continue
+    if (key === 'require_extra_approval_for_unattributed_changes' && typeof actual[key] === 'boolean') continue
+    return false
+  }
+  return true
+}
+
 function baselineMatches(value: unknown): boolean {
   const wanted = desiredRuleset()
   if (!record(value) || value.name !== wanted.name || value.target !== wanted.target ||
@@ -54,7 +70,13 @@ function baselineMatches(value: unknown): boolean {
   const wantedRules = wanted.rules as Record<string, unknown>[]
   return wantedRules.every(wantedRule => {
     const matches = actualRules.filter(rule => record(rule) && rule.type === wantedRule.type)
-    return matches.length === 1 && equal(matches[0], wantedRule)
+    if (matches.length !== 1) return false
+    if (wantedRule.type === 'pull_request') {
+      const actual = matches[0]
+      return record(actual) && Object.keys(actual).every(key => ['type', 'parameters'].includes(key)) &&
+        pullRequestParamsMatch(actual.parameters, wantedRule.parameters as Record<string, unknown>)
+    }
+    return equal(matches[0], wantedRule)
   })
 }
 

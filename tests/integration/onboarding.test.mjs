@@ -27,7 +27,7 @@ function harness(t) {
   const env = {
     GOV_KEY: rsa(), AUTO_KEY: rsa(), GOV_ID: '1', AUTO_ID: '2', GOV_INSTALL: '11', AUTO_INSTALL: '22',
     VERIFIER_PUBLIC_KEY: verifierPem, QUEUE_SECRET: randomBytes(32).toString('hex'),
-    ORG_ID: '3', BOT_IDS: '9,10', WEBHOOK_SECRET: randomBytes(32).toString('hex'),
+    ORG_ID: '3', BOT_IDS: '101,102', WEBHOOK_SECRET: randomBytes(32).toString('hex'),
     DB: db, EVENTS: { async send(job, options) { jobs.push(structuredClone(job)); delays.push(options.delaySeconds) } }
   }
   installFetchGuard(github.handle)

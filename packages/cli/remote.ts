@@ -4,7 +4,7 @@ import {files,mergeManagedFile} from '../core/files.ts'
 type Runtime = {
   env:NodeJS.ProcessEnv
   request:typeof fetch
-  apply:(repo:string,gov:string,auto:string,event:Record<string,unknown>,options:{governanceAppId?:number})=>Promise<unknown>
+  apply:(repo:string,gov:string,auto:string,event:Record<string,unknown>,options:{governanceAppId?:number,governanceBotId?:number})=>Promise<unknown>
 }
 const runtime:Runtime={
   env:process.env,
@@ -56,7 +56,11 @@ export async function remote(args:string[],io:Runtime=runtime){
   const info={command,repo,id,apply}
   if(apply && auto){
     requireThat(await scope(auto)===id,'两个应用的仓库授权不一致')
-    const options=configured===undefined?{}:{governanceAppId:numeric(configured)}
+    const botConfigured=io.env.TEKAL_GOVERNANCE_BOT_ID
+    const options={
+      ...(configured===undefined?{}:{governanceAppId:numeric(configured)}),
+      ...(botConfigured===undefined?{}:{governanceBotId:numeric(botConfigured)})
+    }
     let report:any
     try{report=await io.apply(repo,gov,auto,{action:command,repository:r},options)}
     catch(e:any){throw Error(e?.code==='ERR_MODULE_NOT_FOUND'?'治理核心模块缺失':'治理执行失败，重新审计后再试')}

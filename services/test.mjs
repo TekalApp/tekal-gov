@@ -116,7 +116,7 @@ assert.deepEqual(grants.slice(0,4),Array(2).fill([
 ]).flat())
 assert.equal(calls.length,2)
 assert.deepEqual(calls.map(c=>c.slice(0,4)),[['renamed','11','22',{}],['renamed','11','22',{}]])
-for(const call of calls){assert.equal(call[4].governanceAppId,1);assert.equal(typeof call[4].resolveReadToken,'function')}
+for(const call of calls){assert.equal(call[4].governanceAppId,1);assert.equal(call[4].governanceBotId,Number(env.BOT_IDS.split(',')[0]));assert.equal(typeof call[4].resolveReadToken,'function')}
 // Cross-repository reads use a separately scoped, read-only installation token.
 const resolveRead=calls[0][4].resolveReadToken
 globalThis.readRepoCurrent=true
