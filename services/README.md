@@ -66,7 +66,7 @@ node --test tests/integration/onboarding.test.mjs
 
 - 部署前将 VERIFIER_PUBLIC_PEM 指向独立验收者通过受控渠道提供并核对指纹的 Ed25519 SPKI 公钥文件（BEGIN PUBLIC KEY）。验收私钥留在独立签发端。每个 Worker 实例在首次消费前固定一次公钥，缺失、格式错误或实例内更换均拒绝处理。轮换时重新部署并停用旧版本。
 - QUEUE_SECRET 交互输入独立的高熵随机值（至少 32 随机字节），与 Webhook 密钥分离。消息签名覆盖任务 ID、仓库 ID 和原文；本次升级改为最小投影后，旧消息原文与新投影不同，必须排空旧队列和死信后再升级。旧密钥消息无法消费。不要给其他服务队列写权限、D1 写权限或读取 Worker Secrets 的权限。
-- BOT_IDS 填两个机器人数字用户 ID，以英文逗号分隔且无空格。组织成员身份检查需要 Governance 的组织 Members 读权限。只向 /github 发送 Governance App 的原生 JSON 投递。新仓事件应含 organization、installation、repository（含 owner、private、visibility 和稳定 ID）。不完整事件由巡检补偿。
+- BOT_IDS 填两个机器人数字用户 ID，顺序为 `<GOV_BOT_ID>,<AUTO_BOT_ID>`，以英文逗号分隔且无空格。组织成员身份检查需要 Governance 的组织 Members 读权限。只向 /github 发送 Governance App 的原生 JSON 投递。新仓事件应含 organization、installation、repository（含 owner、private、visibility 和稳定 ID）。不完整事件由巡检补偿。
 - Webhook 只触发重查。组织所有者用未编辑的独立 PR 评论提交 /tekal approve <绑定摘要> 和 /tekal receipt <独立签发的单行 JSON 信封>。撤销用 /tekal revoke。不得在评论中放私钥、令牌或敏感证据。
 
 ## 发布前本地验证

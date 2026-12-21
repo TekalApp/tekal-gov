@@ -39,6 +39,7 @@ type Issue = {milestone?:{number:number,title:string}|null, number:number, state
 type Pull = {number:number, state:string, body:string, html_url:string, head:{ref:string, sha:string, repo:{id:number}}, base:{ref:string, sha?:string}}
 export type ReconcileOptions = {
   governanceAppId?: number
+  governanceBotId?: number
   resolveReadToken?: (repo: string) => Promise<string>
 }
 type Report = {
@@ -65,6 +66,8 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
   requireValue(options && typeof options === 'object' && !Array.isArray(options), '选项无效')
   requireValue(options.governanceAppId === undefined || (typeof options.governanceAppId === 'number' &&
     Number.isSafeInteger(options.governanceAppId) && options.governanceAppId > 0), '治理 App ID 无效')
+  requireValue(options.governanceBotId === undefined || (typeof options.governanceBotId === 'number' &&
+    Number.isSafeInteger(options.governanceBotId) && options.governanceBotId > 0), '治理 Bot ID 无效')
   requireValue(options.resolveReadToken === undefined || typeof options.resolveReadToken === 'function', '只读凭据解析器无效')
   if (event.pull_request !== undefined) {
     requireValue(event.pull_request && typeof event.pull_request === 'object' && !Array.isArray(event.pull_request), 'PR 事件无效')
@@ -188,11 +191,17 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
   const matches = issues.filter(item => typeof item.body === 'string' && item.body.includes(ISSUE_MARKER))
   requireValue(matches.length <= 1, '存在重复接入 Issue')
   if (!shared && matches.length > 0) {
-    requireValue(options.governanceAppId !== undefined, '缺少可信治理 App ID，无法核实接入 Issue 来源')
     for (const match of matches) {
-      requireValue(match.performed_via_github_app?.id === options.governanceAppId &&
-        match.user?.type === 'Bot' && Number.isSafeInteger(match.user?.id) && match.user.id > 0 &&
+      requireValue(match.user?.type === 'Bot' && Number.isSafeInteger(match.user?.id) && match.user.id > 0 &&
         typeof match.user?.login === 'string' && match.user.login.endsWith('[bot]'), '接入 Issue 标记来源不可信')
+      if (match.performed_via_github_app != null) {
+        requireValue(options.governanceAppId !== undefined, '缺少可信治理 App ID，无法核实接入 Issue 来源')
+        requireValue(match.performed_via_github_app.id === options.governanceAppId &&
+          (options.governanceBotId === undefined || match.user.id === options.governanceBotId), '接入 Issue 标记来源不可信')
+      } else {
+        requireValue(options.governanceBotId !== undefined, '缺少可信治理 Bot ID，无法核实接入 Issue 来源')
+        requireValue(match.user.id === options.governanceBotId, '接入 Issue 标记来源不可信')
+      }
     }
   }
   let issue:Issue = shared ? await readShared('/repos/TekalApp/tekal-gov/issues/1') : matches[0]

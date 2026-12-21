@@ -323,10 +323,12 @@ test('hash-algorithm 元数据门禁先于所有写入，异常值零写', async
   assert(h.calls.every(call => call.method === 'GET'))
 })
 
-test('伪造接入标记与缺少可信治理 App ID 在写入前拒绝', async t => {
+test('伪造接入标记与缺少可信治理 App/Bot ID 在写入前拒绝', async t => {
   const cases = [
     [issue(undefined, {performed_via_github_app: {id: 999, slug: 'other'}}), {governanceAppId: GOV_APP_ID}, /标记来源不可信/],
-    [issue(undefined, {performed_via_github_app: null}), {governanceAppId: GOV_APP_ID}, /标记来源不可信/],
+    [issue(undefined, {performed_via_github_app: null}), {governanceAppId: GOV_APP_ID}, /缺少可信治理 Bot ID/],
+    [issue(undefined, {performed_via_github_app: null, user: {id: 999, login: 'other[bot]', type: 'Bot'}}), {governanceAppId: GOV_APP_ID, governanceBotId: APP.id}, /标记来源不可信/],
+    [issue(undefined, {performed_via_github_app: APP_META, user: {id: 999, login: 'other[bot]', type: 'Bot'}}), {governanceAppId: GOV_APP_ID, governanceBotId: APP.id}, /标记来源不可信/],
     [issue(undefined, {user: {id: 123, login: 'owner', type: 'User'}}), {governanceAppId: GOV_APP_ID}, /标记来源不可信/],
     [issue(undefined, {user: {id: 123, login: 'tekal-governance', type: 'Bot'}}), {governanceAppId: GOV_APP_ID}, /标记来源不可信/],
     [issue(), undefined, /缺少可信治理 App ID/]
@@ -338,6 +340,14 @@ test('伪造接入标记与缺少可信治理 App ID 在写入前拒绝', async 
     assert(forged.calls.every(call => call.method === 'GET'))
     mock.mock.restore()
   }
+  const realBotIssue = harness({
+    issue: issue(undefined, {performed_via_github_app: null}),
+    rulesets: [{...rulesetBody(), id: 7}]
+  })
+  t.mock.method(globalThis, 'fetch', realBotIssue.fetchMock)
+  const reused = await reconcile(REPO, 'gov-test-value', 'auto-test-value', {}, {governanceAppId: GOV_APP_ID, governanceBotId: APP.id})
+  assert.equal(reused.issue, 2)
+  assert.equal(reused.issueCreated, false)
 })
 
 test('巡检保留已批准自动合并，不重置仓库自动合并设置', async t => {
@@ -384,6 +394,13 @@ test('受管文件合并保留扩展与执行位，冲突停止后续写入', as
 test('evaluateRulesets 仅接受完整严格基线，无 App 时拒绝检查规则', () => {
   const baseline = {...rulesetBody(), id: 7}
   assert.deepEqual(evaluateRulesets([baseline], REPO), {status: 'compliant', drift: []})
+  const ghDefaults = structuredClone(baseline)
+  Object.assign(ghDefaults.rules[3].parameters, {
+    required_reviewers: [],
+    dismissal_restriction: {enabled: false, allowed_actors: []},
+    require_extra_approval_for_unattributed_changes: true
+  })
+  assert.deepEqual(evaluateRulesets([ghDefaults], REPO), {status: 'compliant', drift: []})
   assert.deepEqual(evaluateRulesets([], REPO), {status: 'missing', drift: []})
   assert.equal(evaluateRulesets([baseline, {...baseline, id: 8}], REPO).status, 'conflict')
   const changes = [
@@ -394,6 +411,9 @@ test('evaluateRulesets 仅接受完整严格基线，无 App 时拒绝检查规�
     rule => {rule.conditions.ref_name.exclude = ['refs/heads/main']},
     rule => {rule.rules[3].parameters.required_approving_review_count = 1},
     rule => {rule.rules[3].parameters.allowed_merge_methods = ['merge']},
+    rule => {rule.rules[3].parameters.required_reviewers = [{id: 1}]},
+    rule => {rule.rules[3].parameters.dismissal_restriction = {enabled: true, allowed_actors: []}},
+    rule => {rule.rules[3].parameters.require_extra_approval_for_unattributed_changes = 'yes'},
     rule => {rule.rules[3].parameters.extra = true},
     rule => {rule.rules[4] = {type: 'required_signatures', parameters: {}}},
   ]
