@@ -1,0 +1,31 @@
+name = "tekal-governance"
+main = "index.ts"
+compatibility_date = "2025-09-01"
+# Native fetch rejects redirects; surface that as an error, not a 3xx response.
+compatibility_flags = ["fetch_redirect_error"]
+workers_dev = false
+[[routes]]
+pattern = "gov.tekal.app"
+custom_domain = true
+[triggers]
+crons = ["2,17,32,47 * * * *"]
+[[d1_databases]]
+binding = "DB"
+database_name = "tekal-events"
+database_id = "addfea04-d444-4f87-a2c2-dd194f806053"
+[[queues.producers]]
+binding = "EVENTS"
+queue = "tekal-events"
+[[queues.consumers]]
+queue = "tekal-events"
+max_batch_size = 1
+max_concurrency = 1
+max_retries = 5
+dead_letter_queue = "tekal-failed"
+[vars]
+ORG_ID = "370613894"
+GOV_ID = "6322664"
+GOV_INSTALL = "195514901"
+AUTO_ID = "6281930"
+AUTO_INSTALL = "194441968"
+BOT_IDS = "371732096,370665960"

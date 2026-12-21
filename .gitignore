@@ -1,0 +1,15 @@
+node_modules/
+
+# 临时材料默认不提交；staging/README.md 等显式文档仍可被跟踪。
+staging/**
+!staging/README.md
+
+# 本机环境与工具输出
+.env
+.env.*
+!.env.example
+*.log
+coverage/
+.DS_Store
+.wrangler/
+.dev.vars
