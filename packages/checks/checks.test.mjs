@@ -70,6 +70,44 @@ test('风险与署名',()=>{
  assert(!validCommit({...commit,message:'docs: 修正\nCo-authored-by: Claude'}))
  assert(!validCommit({...commit,verification:{verified:false}}))
 })
+test('#27 validCommit 对齐 CLI 署名与 trailer 校验规则',()=>{
+ assert(validCommit({...commit,message:'docs: 说明 Anthropic 与 Claude 规范\n\n正文提及 Claude、Anthropic、noreply@anthropic.com 应放行'}))
+ assert(validCommit({...commit,message:'feat(docs): 补充说明\r\n\r\nSigned-off-by: User <user@example.org>'}))
+ assert(!validCommit({...commit,verification:{verified:false}}))
+ assert(!validCommit({...commit,message:'invalid header'}))
+ for(const field of ['author','committer']){
+  for(const bad of [
+   null,
+   undefined,
+   {name:'',email:'user@example.org'},
+   {name:'   ',email:'user@example.org'},
+   {name:'User',email:''},
+   {name:'User',email:'   '},
+   {name:123,email:'user@example.org'},
+   {name:'User',email:['user@example.org']},
+   {name:'Anthropic',email:'user@example.org'},
+   {name:'User',email:'noreply@anthropic.com'},
+   {name:'Ｃｌａｕｄｅ',email:'user@example.org'},
+   {name:'User',email:'Ａｎｔｈｒｏｐｉｃ@example.org'},
+  ]){
+   assert(!validCommit({...commit,[field]:bad}),`${field}:${JSON.stringify(bad)}`)
+  }
+ }
+ for(const trailer of [
+  'Co-authored-by: Anthropic <noreply@anthropic.com>',
+  'Co-authored-by: Ｃｌａｕｄｅ',
+  'Coauthored by: Claude',
+  '🤖 Generated with Claude Code',
+  'Generated with Anthropic',
+  'Signed-off-by: noreply@anthropic.com',
+  'Author: Claude <claude@example.org>',
+  'Committer: Ａｎｔｈｒｏｐｉｃ <a@example.org>',
+  'Ｃｏ-ａｕｔｈｏｒｅｄ-ｂｙ: Claude',
+ ]){
+  assert(!validCommit({...commit,message:`docs: 修正\n${trailer}`}),trailer)
+  assert(!validCommit({...commit,message:`docs: 修正\r\n${trailer}`}),`crlf:${trailer}`)
+ }
+})
 test('拒绝不完整上下文和超期签发',async()=>{
  assert(!await verify(acceptance,keys.publicKey,{}))
  assert(!await verify(await sign({...receipt,expiresAt:now+1801},keys.privateKey),keys.publicKey,binding))
