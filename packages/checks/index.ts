@@ -13,7 +13,7 @@ const org='TekalApp'
 const slug=/^[a-z0-9_.-]+$/i
 function validRepo(s:string) {return slug.test(s) && s!=='.' && s!=='..'}
 const id=(n:any)=>Number.isSafeInteger(n)&&n>0
-const closing=/\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b[^\n]*?(?:#\d+|[\w.-]+\/[\w.-]+#\d+|https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues|pull)\/\d+)/i
+const closing=/\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)(?::[ \t]*|[ \t]+)(?:#\d+|[\w.-]+\/[\w.-]+#\d+|https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues|pull)\/\d+)/i
 export function primaryReference(body:string,repo:string) {
   const text=String(body??'').replaceAll('\r\n','\n')
   const refs=[...text.matchAll(/^(Refs|Closes) +(?:TekalApp\/([\w.-]+))?#([1-9]\d*) *$/gim)]

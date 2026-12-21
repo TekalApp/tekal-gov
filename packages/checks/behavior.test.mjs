@@ -90,8 +90,24 @@ test('标题、引入提交和正文混合关闭指令均拒绝，叙述编号�
   const f=fixture()
   await f.approve(f.resolver)
   assert.equal((await f.run(f.resolver)).passed,true)
-  for(const mutate of [s=>s.title='Fixes #2',s=>s.message='fix: 修正\nCloses TekalApp/demo#2',
-    s=>s.body='Refs #2\nResolves #8',s=>s.body='Refs #2\nCloses #3']) {
+  for(const mutate of [
+    s=>s.message='fix(ci): 使用支持 SHA-256 的检出步骤 (#1)',
+    s=>s.message='fix: 修复登录问题 (#2)',
+    s=>s.title='fix(checks): 修复误判 (#2)',
+    s=>s.body='Refs #2\n本次 fix 涉及背景 #8，但不自动关闭。'
+  ]) {
+    const g=fixture();mutate(g.state);await g.approve(g.resolver)
+    assert.equal((await g.run(g.resolver)).passed,true)
+  }
+  for(const mutate of [
+    s=>s.title='Fixes #2',
+    s=>s.title='Closes: #3',
+    s=>s.title='fix: #2',
+    s=>s.message='fix: 修正\nCloses TekalApp/demo#2',
+    s=>s.body='Refs #2\nResolves #8',
+    s=>s.body='Refs #2\nCloses #3',
+    s=>s.body='Refs #2\nfixed https://github.com/TekalApp/demo/issues/2'
+  ]) {
     const g=fixture();await g.approve(g.resolver);mutate(g.state)
     assert.equal((await g.run(g.resolver)).passed,false)
   }
