@@ -73,7 +73,7 @@ export async function remote(args:string[],io:Runtime=runtime){
   const drift:string[]=[]
   let activation='unknown'
   let baselineReady=false
-  const settings={default_branch:'main',has_issues:true,allow_squash_merge:true,allow_merge_commit:false,allow_rebase_merge:false,allow_auto_merge:false}
+  const settings={default_branch:'main',has_issues:true,allow_squash_merge:true,allow_merge_commit:false,allow_rebase_merge:false}
   for(const [key,value] of Object.entries(settings)) if(r[key]!==value) drift.push(key)
   const branch=await get(root+'/branches/main',gov,true)
   const sha=branch?.commit?.sha

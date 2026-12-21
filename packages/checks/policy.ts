@@ -13,10 +13,22 @@ export function risk(files:any[], internal:boolean) {
 export function mergePolicy(level:string, ownerApproved:boolean) {
   return {allowed: ownerApproved === true && (level === 'low' || level === 'high'), autoMerge:false, merger:'owner'}
 }
+const forbiddenAttribution = /claude|anthropic|noreply@anthropic/i
+const trailerLine = /^\s*(?:co-?authored[- ]by|author|committer|generated|🤖|signed-off-by)/i
 export function validCommit(c:any) {
   const m = c.message
-  return c.verification?.verified === true && typeof m === 'string' &&
-    /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^()\r\n]+\))?!?: \S/.test(m)
-    && [c.author,c.committer].every(a=>a?.name && a.email && !/claude/i.test(a.name+' '+a.email))
-    && !/^\s*(?:co-authored-by|signed-off-by|author|committer):[^\n]*claude/im.test(m)
+  if (c.verification?.verified !== true || typeof m !== 'string' ||
+    !/^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^()\r\n]+\))?!?: \S/.test(m)) {
+    return false
+  }
+  const identitiesValid = [c.author, c.committer].every(a =>
+    typeof a?.name === 'string' && a.name.trim().length > 0 &&
+    typeof a?.email === 'string' && a.email.trim().length > 0 &&
+    !forbiddenAttribution.test((a.name + ' ' + a.email).normalize('NFKC'))
+  )
+  if (!identitiesValid) return false
+  const trailers = m.split(/\r?\n/)
+    .map(line => line.normalize('NFKC'))
+    .filter(line => trailerLine.test(line))
+  return trailers.every(line => !forbiddenAttribution.test(line))
 }

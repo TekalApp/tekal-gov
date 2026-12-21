@@ -259,3 +259,43 @@ test('#6 激活前回读拒绝可见性变更，应用 ID 可按需传递给核�
   await assert.rejects(remote(args('upgrade','--apply'),first))
   assert.equal(first.state.writes,1)
 })
+test('#27 allow_auto_merge: true 不计为漂移，其他仓库设置漂移仍严格检出',async()=>{
+  const ro=mock()
+  replaceResponse(ro,'',r=>({...r,allow_auto_merge:true}))
+  for(const cmd of ['audit','verify']){
+    const result=await remote(args(cmd),ro)
+    assert.ok('ok' in result && result.ok && !result.failed)
+    assert.deepEqual(result.drift,[])
+  }
+  assert.equal(ro.state.writes,0)
+  const act=activation()
+  replaceResponse(act,'',r=>({...r,allow_auto_merge:true}))
+  const dry=await remote(args('activate'),act)
+  assert.ok('status' in dry && dry.status==='would-create')
+  assert.equal(act.state.writes,0)
+  const applied=await remote(args('activate','--apply'),act)
+  assert.ok('status' in applied && applied.status==='created')
+  assert.equal(act.state.writes,1)
+  const second=await remote(args('activate','--apply'),act)
+  assert.ok('status' in second && second.status==='active')
+  assert.equal(act.state.writes,1)
+  const drifts:[string,unknown][]=[
+    ['allow_merge_commit',true],
+    ['allow_rebase_merge',true],
+    ['allow_squash_merge',false],
+    ['has_issues',false],
+    ['default_branch','develop'],
+  ]
+  for(const [key,value] of drifts){
+    const io=mock()
+    replaceResponse(io,'',r=>({...r,[key]:value}))
+    for(const cmd of ['audit','verify']){
+      const result=await remote(args(cmd),io)
+      assert.ok('failed' in result && result.failed && !result.ok,key)
+      assert.ok(result.drift.includes(key),`${cmd}:${key}`)
+    }
+    await assert.rejects(remote(args('activate'),io),/基线存在偏差/)
+    await assert.rejects(remote(args('activate','--apply'),io),/基线存在偏差/)
+    assert.equal(io.state.writes,0)
+  }
+})
