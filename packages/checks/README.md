@@ -47,7 +47,7 @@ node "$GOV/packages/checks/context.mjs" tekal-app 42 > context.json
 }
 ```
 
-`finalDelivery.evidence` 必须与两个顶层字段一致。字段是 `tekal-v3` 的可选扩展，同仓/跨仓共用；旧 CLI 的 context 绑定和 Refs 凭据格式保持不变，但其当前 `attest` 尚不接受这些 Closes 扩展，需另行协调 CLI 支持（本次未修改 CLI），或由受信调度者调用本模块导出的 `sign` 签发。不要手工伪造签名。
+`finalDelivery.evidence` 必须与两个顶层字段一致。字段是 `tekal-v3` 的可选扩展，同仓/跨仓共用；旧 CLI 的 context 绑定和 Refs 凭据格式保持不变，`packages/cli` 的 `attest` 现已原生支持校验并签发上述 `Closes` 最终交付字段（也可由受信调度者调用本模块导出的 `sign` 签发）。不要手工伪造签名。
 
 ```sh
 node "$GOV/packages/cli/index.ts" attest reviewed.json private.pem > receipt.json &&

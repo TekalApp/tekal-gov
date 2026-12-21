@@ -40,16 +40,64 @@ async function jwt(id:string,pem:string) {
   return data+"."+base64(new Uint8Array(await crypto.subtle.sign(algorithm,key,bytes(data))))
 }
 
-async function api(path:string,token:string,body?:object,allowMissing=false):Promise<any> {
+const DRIFT_MARKER = "<!-- tekal-governance:drift:v1 -->"
+const DRIFT_REPORT_START = "<!-- tekal-governance:drift-report -->"
+const DRIFT_REPORT_END = "<!-- /tekal-governance:drift-report -->"
+
+async function api(path:string,token:string,body?:object,allowMissing=false,method?:string):Promise<any> {
   const res = await fetch("https://api.github.com"+path,{
-    method:body?"POST":"GET",redirect:"error",signal:AbortSignal.timeout(15000),
+    method:method??(body?"POST":"GET"),redirect:"error",signal:AbortSignal.timeout(15000),
     headers:{Authorization:"Bearer "+token,"User-Agent":"TekalApp-governance",
       Accept:"application/vnd.github+json","Content-Type":"application/json"},
-    body:JSON.stringify(body)
+    body:body===undefined?undefined:JSON.stringify(body)
   })
   if (allowMissing && res.status===404) return null
   if (!res.ok) throw Error("GitHub "+res.status)
   return res.json()
+}
+
+function driftSummary(report:any) {
+  return {
+    event:"tekal.drift",
+    repository:typeof report.repository==="string"?report.repository:"",
+    repositoryId:Number.isSafeInteger(report.repositoryId)?report.repositoryId:0,
+    status:typeof report.status==="string"?report.status:"needs-review",
+    drift:Array.isArray(report.drift)?report.drift.filter((d:unknown)=>typeof d==="string").slice(0,100):[],
+    omittedDrift:Number.isSafeInteger(report.omittedDrift)&&report.omittedDrift>0?report.omittedDrift:0,
+    pullRequest:Number.isSafeInteger(report.pullRequest?.number)?report.pullRequest.number:null
+  }
+}
+
+async function recordDriftIssue(e:Env,repo:string,gov:string,report:any) {
+  const botId=Number(e.BOT_IDS.split(",")[0])
+  const govId=Number(e.GOV_ID)
+  const root="/repos/TekalApp/"+repo
+  const open:any[]=[]
+  for(let page=1;;page++) {
+    const rows=await api(root+"/issues?state=open&per_page=100&page="+page,gov)
+    if(!Array.isArray(rows) || rows.length>100) throw Error("Invalid issues response")
+    open.push(...rows)
+    if(rows.length<100) break
+  }
+  const matches=open.filter(item=>!item?.pull_request && item?.state==="open" &&
+    typeof item.body==="string" && item.body.includes(DRIFT_MARKER) &&
+    item.user?.type==="Bot" && item.user.id===botId &&
+    (item.performed_via_github_app==null || item.performed_via_github_app.id===govId))
+  if(matches.length>1) throw Error("Duplicate drift issues")
+  const summary=driftSummary(report)
+  const body=`${DRIFT_MARKER}\n# 治理配置漂移告警：${repo}\n\n`+
+    "定期巡检检测到非受管文件类的治理配置漂移。请核查并按操作手册修复；本告警由 Tekal governance 自动维护。\n\n"+
+    `${DRIFT_REPORT_START}\n\`\`\`json\n${JSON.stringify(summary,null,2)}\n\`\`\`\n${DRIFT_REPORT_END}\n`
+  if(body.length>65000) throw Error("Drift report too large")
+  if(!matches.length) {
+    await api(root+"/issues",gov,{title:"治理配置漂移告警："+repo,body,type:"Task"})
+    return
+  }
+  const current=matches[0]
+  if(!Number.isSafeInteger(current.number) || current.number<1) throw Error("Invalid drift issue")
+  if(current.body!==body) {
+    await api(root+"/issues/"+current.number,gov,{body},false,"PATCH")
+  }
 }
 
 async function token(e:Env,role:"GOV"|"AUTO",repo?:number,permissions?:Record<string,string>) {
@@ -270,10 +318,18 @@ async function processJob(e:Env,j:Job) {
         try {
           const auto=await token(e,"AUTO",j.repo)
           const stale=event.repository && event.repository.full_name!==current.full_name
-          await reconcile(current.name,gov,auto,stale?{}:event,{
+          const report=await reconcile(current.name,gov,auto,stale?{}:event,{
             governanceAppId:Number(e.GOV_ID),
             governanceBotId:Number(e.BOT_IDS.split(",")[0]),
-            resolveReadToken:repo=>resolveReadToken(e,repo)})
+            resolveReadToken:repo=>resolveReadToken(e,repo)}) as any
+          if(report && typeof report==="object" && !report.skipped &&
+              ((Array.isArray(report.drift) && report.drift.length>0) || report.omittedDrift>0)) {
+            console.warn(JSON.stringify(driftSummary(report)))
+            const nonFileDrift=(Array.isArray(report.drift) && report.drift.some((d:unknown)=>typeof d==="string" && !d.startsWith("managed-file:"))) || report.omittedDrift>0
+            if(report.issueUpdated===false && nonFileDrift) {
+              await recordDriftIssue(e,current.name,gov,report)
+            }
+          }
         } finally {
           await releaseLease(e,j.repo,owner)
         }

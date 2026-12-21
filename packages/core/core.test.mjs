@@ -590,3 +590,47 @@ test('双规则仅接受可信 App 的独立严格检查，仍严格核验主基
   await run(c=>h.state.rulesets.push({...c,id:9}))
   assert(!h.calls.some(c=>c.path.includes('/rulesets') && c.method!=='GET'))
 })
+
+test('evaluateRulesets 兼容加严型仓库 CI 必需检查并拒绝篡改或冒充', () => {
+  const baseline = {...rulesetBody(), id: 7}
+  const checks = {...rulesetBody(), id: 8, name: 'Tekal governance required checks',
+    source_type: 'Repository', source: 'TekalApp/demo',
+    rules: [{type: 'required_status_checks', parameters: {
+      strict_required_status_checks_policy: true,
+      required_status_checks: [{context: 'tekal/governance', integration_id: 123}]
+    }}]}
+  const repoChecks = {...rulesetBody(), id: 9, name: 'Tekal repository required checks',
+    source_type: 'Repository', source: 'TekalApp/demo',
+    rules: [{type: 'required_status_checks', parameters: {
+      strict_required_status_checks_policy: true,
+      do_not_enforce_on_create: false,
+      required_status_checks: [{context: 'Node.js 24 检查', integration_id: 15368}]
+    }}]}
+  assert.deepEqual(evaluateRulesets([baseline, checks, repoChecks], REPO, 123), {status: 'compliant', drift: []})
+  assert.equal(evaluateRulesets([baseline, checks, repoChecks, {...repoChecks, id: 10}], REPO, 123).status, 'conflict')
+  const mutations = [
+    r => {r.bypass_actors = [{actor_id: 1}]},
+    r => {r.source = 'TekalApp/other'},
+    r => {r.rules[0].parameters.strict_required_status_checks_policy = false},
+    r => {r.rules[0].parameters.do_not_enforce_on_create = true},
+    r => {r.rules[0].parameters.required_status_checks = [{context: 'tekal/governance', integration_id: 15368}]},
+    r => {r.rules[0].parameters.required_status_checks = [{context: 'Tekal/Governance', integration_id: 15368}]},
+    r => {r.rules[0].parameters.required_status_checks = [{context: ' Node.js 24 检查 ', integration_id: 15368}]},
+    r => {r.rules[0].parameters.required_status_checks = [{context: 'Node.js 24 检查', integration_id: null}]},
+    r => {r.rules[0].parameters.required_status_checks = []},
+    r => {r.rules[0].parameters.required_status_checks = [
+      {context: 'Node.js 24 检查', integration_id: 15368},
+      {context: 'Node.js 24 检查', integration_id: 15368}
+    ]},
+    r => {r.rules[0].parameters.required_status_checks = [
+      {context: 'Node.js 24 检查', integration_id: 15368},
+      {context: 'node.js 24 检查', integration_id: 15368}
+    ]},
+    r => {r.rules.push({type: 'deletion'})}
+  ]
+  for (const mutate of mutations) {
+    const bad = structuredClone(repoChecks)
+    mutate(bad)
+    assert.equal(evaluateRulesets([baseline, checks, bad], REPO, 123).status, 'drift', String(mutate))
+  }
+})

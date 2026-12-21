@@ -1,6 +1,6 @@
 import {files, mergeManagedFile} from './files.ts'
 import {check} from '../checks/index.ts'
-import {appliesToMain, CHECKS_NAME, desiredRuleset, evaluateRulesets, RULESET_NAME} from './policy.ts'
+import {appliesToMain, CHECKS_NAME, desiredRuleset, evaluateRulesets, REPO_CHECKS_NAME, RULESET_NAME} from './policy.ts'
 
 export {evaluateRulesets} from './policy.ts'
 
@@ -44,6 +44,7 @@ export type ReconcileOptions = {
 }
 type Report = {
   repository:string, repositoryId:number, status:string, issue:number, issueCreated:boolean,
+  issueUpdated:boolean,
   rootCommit:string|null, ruleset:Record<string, unknown>|null, pullRequest:Record<string, unknown>|null,
   requiredChecksActivated:false, autoMerge:false, drift:string[], omittedDrift:number,
   managedFiles:string[], error?:string
@@ -126,7 +127,9 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     requireValue(marker < 0 || end >= 0, '漂移报告标记不完整')
     const suffix = marker < 0 ? '\n' : original.slice(end + REPORT_END.length)
     const prefix = (marker < 0 ? original : original.slice(0, marker)).trimEnd()
-    return `${prefix}\n\n${REPORT_START}\n\`\`\`json\n${JSON.stringify(report, null, 2)}\n\`\`\`\n${REPORT_END}${suffix}`
+    const {issueUpdated: _internal, ...publicReport} = report
+    void _internal
+    return `${prefix}\n\n${REPORT_START}\n\`\`\`json\n${JSON.stringify(publicReport, null, 2)}\n\`\`\`\n${REPORT_END}${suffix}`
   }
   async function updateIssue(issue:Issue, report:Report) {
     if (shared || issue.state !== 'open') return
@@ -137,6 +140,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       requireValue(updated?.number === issue.number && typeof updated.body === 'string', '接入 Issue 更新失败')
       issue.body = updated.body
     }
+    report.issueUpdated = true
   }
 
   const repository = await api(`/repos/${ORG}/${repo}`)
@@ -229,7 +233,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
   requireValue(Number.isSafeInteger(issue?.number) && issue.number > 0 && typeof issue.body === 'string', '接入 Issue 无效')
   const report:Report = {
     repository: `${ORG}/${repo}`, repositoryId: repository.id, status: 'in_progress', issue: issue.number,
-    issueCreated, rootCommit: null, ruleset: null, pullRequest: null, requiredChecksActivated: false,
+    issueCreated, issueUpdated: false, rootCommit: null, ruleset: null, pullRequest: null, requiredChecksActivated: false,
     autoMerge: false, drift: [], omittedDrift: 0, managedFiles: managedEntries.map(([path]) => path)
   }
   const reference = shared ? 'TekalApp/tekal-gov#1' : '#' + issue.number
@@ -327,7 +331,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       rulesets.push({...detail, source:detail.source ?? summary.source, source_type:detail.source_type ?? summary.source_type})
     }
     const evaluation = evaluateRulesets(rulesets, repo, options.governanceAppId)
-    const existing = rulesets.filter(rule => appliesToMain(rule) || rule.name === RULESET_NAME || rule.name === CHECKS_NAME)
+    const existing = rulesets.filter(rule => appliesToMain(rule) || rule.name === RULESET_NAME || rule.name === CHECKS_NAME || rule.name === REPO_CHECKS_NAME)
     const named = rulesets.find((item:any) => item.name === RULESET_NAME)
     if (existing.length) {
       const actual = named ?? existing[0]

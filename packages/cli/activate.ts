@@ -1,5 +1,5 @@
 import {evaluateRulesets} from '../core/index.ts'
-import {RULESET_NAME,CHECKS_NAME as name,desiredRuleset} from '../core/policy.ts'
+import {RULESET_NAME,CHECKS_NAME as name,REPO_CHECKS_NAME,desiredRuleset} from '../core/policy.ts'
 const context='tekal/governance'
 const positive=(n:number)=>Number.isSafeInteger(n)&&n>0
 const sha=(s:string)=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s)
@@ -13,11 +13,41 @@ function strict(rule:any){
   return p?.strict_required_status_checks_policy===true &&
     (p.do_not_enforce_on_create===undefined||p.do_not_enforce_on_create===false)
 }
+function normalizeCheckRule(rule:any):string|null{
+  if(!rule||rule.type!=='required_status_checks'||!strict(rule)) return null
+  const entries=rule.parameters?.required_status_checks
+  if(!Array.isArray(entries)||!entries.length) return null
+  const normalized:string[]=[]
+  for(const e of entries){
+    if(!e||typeof e.context!=='string'||!e.context.trim()||e.context!==e.context.trim()||!positive(e.integration_id)) return null
+    normalized.push(JSON.stringify([e.context.toLowerCase(),e.context,e.integration_id]))
+  }
+  return JSON.stringify(normalized.sort())
+}
+function effectiveChecksMatch(effective:any[],expectedRulesets:any[]){
+  const actual=effective.filter(r=>r.type==='required_status_checks')
+  if(actual.length!==expectedRulesets.length) return false
+  const actualKeys=actual.map(normalizeCheckRule)
+  if(actualKeys.some(k=>k===null)) return false
+  const expectedKeys=expectedRulesets.map(rs=>Array.isArray(rs?.rules)&&rs.rules.length===1?normalizeCheckRule(rs.rules[0]):null)
+  if(expectedKeys.some(k=>k===null)) return false
+  actualKeys.sort()
+  expectedKeys.sort()
+  return actualKeys.every((k,i)=>k===expectedKeys[i])
+}
 export function bound(rules:any[],app:number){
   const checks=rules.filter(r=>r.type==='required_status_checks')
-  if(!positive(app)||checks.length!==1||!strict(checks[0])) return false
-  const entries=checks[0].parameters.required_status_checks
-  return Array.isArray(entries)&&entries.length===1&&entries[0]?.context===context&&entries[0].integration_id===app
+  if(!positive(app)||!checks.length||checks.some(c=>!strict(c)||!Array.isArray(c.parameters?.required_status_checks)||!c.parameters.required_status_checks.length)) return false
+  const entries=checks.flatMap(c=>c.parameters.required_status_checks)
+  const seen=new Set<string>()
+  for(const e of entries){
+    if(!e||typeof e.context!=='string'||!e.context.trim()||e.context!==e.context.trim()||!positive(e.integration_id)) return false
+    const key=e.context.toLowerCase()
+    if(seen.has(key)) return false
+    seen.add(key)
+  }
+  const gov=entries.filter(e=>e.context.toLowerCase()===context)
+  return gov.length===1&&gov[0].context===context&&gov[0].integration_id===app
 }
 export async function inspectRules(root:string,app:number,get:(path:string)=>Promise<any>){
   const path=root+'/rulesets'
@@ -52,8 +82,14 @@ export async function inspectRules(root:string,app:number,get:(path:string)=>Pro
   const baselineReady=drift.length===0
   for(const reason of full.drift) if(!drift.includes(reason)) drift.push(reason)
   const independent=details.find(r=>r.name===name)
-  const pending=!independent&&!effective.some(r=>r.type==='required_status_checks')
-  const active=!!independent&&full.status==='compliant'&&bound(effective,app)
+  const repoChecks=details.find(r=>r.name===REPO_CHECKS_NAME)
+  const expectedPending=repoChecks?[repoChecks]:[]
+  const expectedActive=[independent,repoChecks].filter(Boolean)
+  const hasGovEffective=effective.some(r=>r.type==='required_status_checks' &&
+    Array.isArray(r.parameters?.required_status_checks) &&
+    r.parameters.required_status_checks.some((e:any)=>typeof e?.context==='string' && e.context.toLowerCase()===context))
+  const pending=!independent&&!hasGovEffective&&effectiveChecksMatch(effective,expectedPending)
+  const active=!!independent&&full.status==='compliant'&&bound(effective,app)&&effectiveChecksMatch(effective,expectedActive)
   if(!pending&&!active) drift.push('rule:required_status_checks')
   return {drift,baselineReady,activation:pending?'pending':active?'active':'invalid',rulesetId:independent?.id}
 }

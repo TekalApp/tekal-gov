@@ -2,7 +2,9 @@
 
 ## 验证状态
 
-三仓（`.github`、`tekal-gov`、`tekal-app`）已完成 SHA-256、签名、Squash、原生类型、双规则集必需检查、新仓自动接入与漂移修复线上验收；`tekal-governance` Worker 当前线上版本为 `5645630d-a36b-4cb5-85ea-9d9291df3284`（详见[M0 实测快照](M0.md)）。文档自检不能替代线上验收，变更或故障恢复后仍须重新回读实测。
+三仓（`.github`、`tekal-gov`、`tekal-app`）已完成 SHA-256、签名、Squash、原生类型、双规则集必需检查、新仓自动接入与漂移修复线上验收，并已开启 `private-vulnerability-reporting` 与 `delete_branch_on_merge`、安装本机 `commit-msg` Hook；`tekal-governance` Worker 当前线上版本为 `5645630d-a36b-4cb5-85ea-9d9291df3284`（详见[M0 实测快照](M0.md)）。文档自检不能替代线上验收，变更或故障恢复后仍须重新回读实测。
+
+仓库如需在 `main` 上额外增加 CI 必需检查（不得重复或替代 `tekal/governance`），可新建独立加严型 Ruleset `Tekal repository required checks`（`target: branch`、`enforcement: active`、`bypass_actors: []`、`strict_required_status_checks_policy: true`，每项检查须显式绑定正整数 `integration_id`）。**注意**：须先合并并重新部署新版 Cloudflare Worker，再在目标仓启用该扩展规则集，避免旧版本巡检误报漂移。
 
 ## 首次实施
 
@@ -28,6 +30,6 @@
 
 - 事件遗漏或限流时检查投递记录、安装范围及限流重试时间。恢复后重放或巡检，从首个未通过步骤续跑。
 - 检查失联时暂停合并，核对 App 来源、权限和服务版本。恢复可信服务后重新检查，禁止移除必需检查放行。
-- 配置漂移时比对最近验证快照，保留无关设置。经所有者批准恢复受影响配置，文件通过回退 PR 恢复。重跑正反例并回读。
+- 配置漂移时比对最近验证快照，保留无关设置。经所有者批准恢复受影响配置，文件通过回退 PR 恢复。重跑正反例并回读。定时巡检遇到既有三仓（`shared`）或已关单仓库的非受管文件类漂移时，除输出脱敏结构化日志 `tekal.drift` 外，会在目标仓幂等维护唯一开放告警单 `治理配置漂移告警：<repo>`（标记 `<!-- tekal-governance:drift:v1 -->`）。
 - 凭据泄露时停用相关自动化，撤销并轮换受影响凭据，更新可信来源，作废旧验收，审计影响范围后重新验收。
 - 每次演练或恢复在原 Issue 记录时间、仓库 ID、规则版本、提交、步骤、预期、实测、脱敏证据链接和遗留风险。未验证项保持待验。
