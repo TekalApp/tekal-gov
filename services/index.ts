@@ -75,11 +75,11 @@ async function recordDriftIssue(e:Env,repo:string,gov:string,report:any) {
   const open:any[]=[]
   for(let page=1;;page++) {
     const rows=await api(root+"/issues?state=open&per_page=100&page="+page,gov)
-    if(!Array.isArray(rows)) throw Error("Invalid issues response")
+    if(!Array.isArray(rows) || rows.length>100) throw Error("Invalid issues response")
     open.push(...rows)
     if(rows.length<100) break
   }
-  const matches=open.filter(item=>!item?.pull_request && item.state==="open" &&
+  const matches=open.filter(item=>!item?.pull_request && item?.state==="open" &&
     typeof item.body==="string" && item.body.includes(DRIFT_MARKER) &&
     item.user?.type==="Bot" && item.user.id===botId &&
     (item.performed_via_github_app==null || item.performed_via_github_app.id===govId))
@@ -94,6 +94,7 @@ async function recordDriftIssue(e:Env,repo:string,gov:string,report:any) {
     return
   }
   const current=matches[0]
+  if(!Number.isSafeInteger(current.number) || current.number<1) throw Error("Invalid drift issue")
   if(current.body!==body) {
     await api(root+"/issues/"+current.number,gov,{body},false,"PATCH")
   }

@@ -314,6 +314,12 @@ test('bound 与 inspectRules 兼容仓库加严型 CI 必需检查并拒绝重�
   assert.equal(bound([govRule,{...ciRule,parameters:{...ciRule.parameters,strict_required_status_checks_policy:false}}],12),false)
   assert.equal(bound([govRule,{...ciRule,parameters:{...ciRule.parameters,required_status_checks:[{context:'Node.js 24 检查',integration_id:null}]}}],12),false)
   assert.equal(bound([govRule,{...ciRule,parameters:{...ciRule.parameters,required_status_checks:[{context:'tekal/governance',integration_id:12}]}}],12),false)
+  assert.equal(bound([govRule,{...ciRule,parameters:{...ciRule.parameters,required_status_checks:[{context:'Tekal/Governance',integration_id:15368}]}}],12),false)
+  assert.equal(bound([govRule,{...ciRule,parameters:{...ciRule.parameters,required_status_checks:[{context:' Node.js 24 检查 ',integration_id:15368}]}}],12),false)
+  assert.equal(bound([govRule,{...ciRule,parameters:{...ciRule.parameters,required_status_checks:[
+    {context:'Node.js 24 检查',integration_id:15368},
+    {context:'node.js 24 检查',integration_id:15368}
+  ]}}],12),false)
   assert.equal(bound([ciRule],12),false)
 
   const repoChecks={
@@ -342,4 +348,37 @@ test('bound 与 inspectRules 兼容仓库加严型 CI 必需检查并拒绝重�
   assert.equal(active.baselineReady,true)
   assert.equal(active.activation,'active')
   assert.deepEqual(active.drift,[])
+
+  const legacyRule={type:'required_status_checks',parameters:{
+    strict_required_status_checks_policy:false,
+    required_status_checks:[{context:'legacy/ci',integration_id:null}]
+  }}
+  const extraStrictRule={type:'required_status_checks',parameters:{
+    strict_required_status_checks_policy:true,
+    required_status_checks:[{context:'extra/ci',integration_id:15368}]
+  }}
+  const makeCustomGet=(details:any[],effectiveChecks:any[])=>async(path:string)=>{
+    if(path.endsWith('/rulesets?includes_parents=true&per_page=100')) return details
+    if(path.endsWith('/rulesets/1')) return baseline
+    if(path.endsWith('/rulesets/88')) return govChecks
+    if(path.endsWith('/rulesets/99')) return repoChecks
+    if(path.endsWith('/rules/branches/main?per_page=100')) return [...baseline.rules,...effectiveChecks]
+    throw Error(path)
+  }
+  // !independent with no REPO_CHECKS_NAME but legacy/undeclared effective required_status_checks must fail.
+  for(const badEffective of [legacyRule,extraStrictRule]){
+    const res=await inspectRules('/repos/TekalApp/sample',12,makeCustomGet([baseline],[badEffective]))
+    assert.equal(res.activation,'invalid')
+    assert.ok(res.drift.includes('rule:required_status_checks'))
+  }
+  // !independent with REPO_CHECKS_NAME but mismatched effective checks (extra or missing) must fail.
+  for(const badEffective of [[],[ciRule,extraStrictRule]]){
+    const res=await inspectRules('/repos/TekalApp/sample',12,makeCustomGet([baseline,repoChecks],badEffective))
+    assert.equal(res.activation,'invalid')
+    assert.ok(res.drift.includes('rule:required_status_checks'))
+  }
+  // active with an undeclared extra strict check on effective rules must fail.
+  const activeWithExtra=await inspectRules('/repos/TekalApp/sample',12,makeCustomGet([baseline,govChecks,repoChecks],[govRule,ciRule,extraStrictRule]))
+  assert.equal(activeWithExtra.activation,'invalid')
+  assert.ok(activeWithExtra.drift.includes('rule:required_status_checks'))
 })

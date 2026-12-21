@@ -122,9 +122,10 @@ function repoChecksMatches(value: unknown, repo: string): boolean {
     const context = entry.context
     const integrationId = entry.integration_id
     if (typeof context !== 'string' || !context.trim() || context !== context.trim() ||
-        context === 'tekal/governance' || seen.has(context) ||
         typeof integrationId !== 'number' || !Number.isSafeInteger(integrationId) || integrationId <= 0) return false
-    seen.add(context)
+    const key = context.toLowerCase()
+    if (key === 'tekal/governance' || seen.has(key)) return false
+    seen.add(key)
     return true
   })
 }

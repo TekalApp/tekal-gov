@@ -127,7 +127,9 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     requireValue(marker < 0 || end >= 0, '漂移报告标记不完整')
     const suffix = marker < 0 ? '\n' : original.slice(end + REPORT_END.length)
     const prefix = (marker < 0 ? original : original.slice(0, marker)).trimEnd()
-    return `${prefix}\n\n${REPORT_START}\n\`\`\`json\n${JSON.stringify(report, null, 2)}\n\`\`\`\n${REPORT_END}${suffix}`
+    const {issueUpdated: _internal, ...publicReport} = report
+    void _internal
+    return `${prefix}\n\n${REPORT_START}\n\`\`\`json\n${JSON.stringify(publicReport, null, 2)}\n\`\`\`\n${REPORT_END}${suffix}`
   }
   async function updateIssue(issue:Issue, report:Report) {
     if (shared || issue.state !== 'open') return

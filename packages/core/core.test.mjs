@@ -614,11 +614,17 @@ test('evaluateRulesets 兼容加严型仓库 CI 必需检查并拒绝篡改或�
     r => {r.rules[0].parameters.strict_required_status_checks_policy = false},
     r => {r.rules[0].parameters.do_not_enforce_on_create = true},
     r => {r.rules[0].parameters.required_status_checks = [{context: 'tekal/governance', integration_id: 15368}]},
+    r => {r.rules[0].parameters.required_status_checks = [{context: 'Tekal/Governance', integration_id: 15368}]},
+    r => {r.rules[0].parameters.required_status_checks = [{context: ' Node.js 24 检查 ', integration_id: 15368}]},
     r => {r.rules[0].parameters.required_status_checks = [{context: 'Node.js 24 检查', integration_id: null}]},
     r => {r.rules[0].parameters.required_status_checks = []},
     r => {r.rules[0].parameters.required_status_checks = [
       {context: 'Node.js 24 检查', integration_id: 15368},
       {context: 'Node.js 24 检查', integration_id: 15368}
+    ]},
+    r => {r.rules[0].parameters.required_status_checks = [
+      {context: 'Node.js 24 检查', integration_id: 15368},
+      {context: 'node.js 24 检查', integration_id: 15368}
     ]},
     r => {r.rules.push({type: 'deletion'})}
   ]
