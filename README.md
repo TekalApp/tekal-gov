@@ -32,7 +32,7 @@ npm test
 
 `.github/workflows/ci.yml` 在推送 `main`、PR 和手动触发时执行锁定依赖安装、类型检查与全部测试，仅授予 `contents: read` 权限。
 
-所有 Action 均固定完整 40 位提交 SHA，不使用浮动标签。Action 所在上游仓库的提交 SHA 是其版本标识，与本仓库是否采用 Git SHA-256 对象格式相互独立。SHA-256 仓库检出兼容性待远端 CI 验证。
+所有 Action 均固定完整 40 位提交 SHA，不使用浮动标签。Action 所在上游仓库的提交 SHA 是其版本标识，与本仓库是否采用 Git SHA-256 对象格式相互独立。SHA-256 仓库检出兼容性已通过远端 GitHub Actions（`Node.js 24 检查`）实测验证。
 
 `.github/dependabot.yml` 每周检查 npm 依赖与 Action 更新。升级 Action 时应同时核对其完整提交 SHA；依赖、锁文件和工作流属于治理高风险范围，不由 Dependabot 自动合并。
 
@@ -42,4 +42,4 @@ npm test
 
 仓库不保存 Token、私钥、密码或真实敏感数据。部署所需秘密由 Cloudflare Workers Secrets 或相应平台凭据机制提供。
 
-更多规范参见组织治理仓库 `TekalApp/tekal-gov` 的 `docs/governance/`；尚未实现的规划不得表述为已交付能力。
+更多规范参见组织治理仓库 `TekalApp/tekal-gov` 的 [docs/GOVERNANCE.md](docs/GOVERNANCE.md) 与 [docs/OPERATIONS.md](docs/OPERATIONS.md)；尚未实现的规划不得表述为已交付能力。
