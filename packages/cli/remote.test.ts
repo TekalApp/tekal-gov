@@ -299,3 +299,47 @@ test('#27 allow_auto_merge: true 不计为漂移，其他仓库设置漂移仍�
     assert.equal(io.state.writes,0)
   }
 })
+
+test('bound 与 inspectRules 兼容仓库加严型 CI 必需检查并拒绝重复或非严格配置',async()=>{
+  const {bound,inspectRules}=await import('./activate.ts')
+  const govRule={type:'required_status_checks',parameters:{
+    strict_required_status_checks_policy:true,
+    required_status_checks:[{context:'tekal/governance',integration_id:12}]
+  }}
+  const ciRule={type:'required_status_checks',parameters:{
+    strict_required_status_checks_policy:true,
+    required_status_checks:[{context:'Node.js 24 检查',integration_id:15368}]
+  }}
+  assert.equal(bound([govRule,ciRule],12),true)
+  assert.equal(bound([govRule,{...ciRule,parameters:{...ciRule.parameters,strict_required_status_checks_policy:false}}],12),false)
+  assert.equal(bound([govRule,{...ciRule,parameters:{...ciRule.parameters,required_status_checks:[{context:'Node.js 24 检查',integration_id:null}]}}],12),false)
+  assert.equal(bound([govRule,{...ciRule,parameters:{...ciRule.parameters,required_status_checks:[{context:'tekal/governance',integration_id:12}]}}],12),false)
+  assert.equal(bound([ciRule],12),false)
+
+  const repoChecks={
+    id:99,name:'Tekal repository required checks',target:'branch',enforcement:'active',
+    bypass_actors:[],source:'TekalApp/sample',source_type:'Repository',
+    conditions:{ref_name:{include:['refs/heads/main'],exclude:[]}},rules:[ciRule]
+  }
+  const govChecks={
+    id:88,name:'Tekal governance required checks',target:'branch',enforcement:'active',
+    bypass_actors:[],source:'TekalApp/sample',source_type:'Repository',
+    conditions:{ref_name:{include:['refs/heads/main'],exclude:[]}},rules:[govRule]
+  }
+  const makeGet=(withGov:boolean)=>async(path:string)=>{
+    if(path.endsWith('/rulesets?includes_parents=true&per_page=100')) return withGov?[baseline,govChecks,repoChecks]:[baseline,repoChecks]
+    if(path.endsWith('/rulesets/1')) return baseline
+    if(path.endsWith('/rulesets/88')) return govChecks
+    if(path.endsWith('/rulesets/99')) return repoChecks
+    if(path.endsWith('/rules/branches/main?per_page=100')) return [...baseline.rules,...(withGov?[govRule]:[]),ciRule]
+    throw Error(path)
+  }
+  const pending=await inspectRules('/repos/TekalApp/sample',12,makeGet(false))
+  assert.equal(pending.baselineReady,true)
+  assert.equal(pending.activation,'pending')
+  assert.deepEqual(pending.drift,[])
+  const active=await inspectRules('/repos/TekalApp/sample',12,makeGet(true))
+  assert.equal(active.baselineReady,true)
+  assert.equal(active.activation,'active')
+  assert.deepEqual(active.drift,[])
+})

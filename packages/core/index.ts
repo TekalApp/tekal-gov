@@ -1,6 +1,6 @@
 import {files, mergeManagedFile} from './files.ts'
 import {check} from '../checks/index.ts'
-import {appliesToMain, CHECKS_NAME, desiredRuleset, evaluateRulesets, RULESET_NAME} from './policy.ts'
+import {appliesToMain, CHECKS_NAME, desiredRuleset, evaluateRulesets, REPO_CHECKS_NAME, RULESET_NAME} from './policy.ts'
 
 export {evaluateRulesets} from './policy.ts'
 
@@ -44,6 +44,7 @@ export type ReconcileOptions = {
 }
 type Report = {
   repository:string, repositoryId:number, status:string, issue:number, issueCreated:boolean,
+  issueUpdated:boolean,
   rootCommit:string|null, ruleset:Record<string, unknown>|null, pullRequest:Record<string, unknown>|null,
   requiredChecksActivated:false, autoMerge:false, drift:string[], omittedDrift:number,
   managedFiles:string[], error?:string
@@ -137,6 +138,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       requireValue(updated?.number === issue.number && typeof updated.body === 'string', '接入 Issue 更新失败')
       issue.body = updated.body
     }
+    report.issueUpdated = true
   }
 
   const repository = await api(`/repos/${ORG}/${repo}`)
@@ -229,7 +231,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
   requireValue(Number.isSafeInteger(issue?.number) && issue.number > 0 && typeof issue.body === 'string', '接入 Issue 无效')
   const report:Report = {
     repository: `${ORG}/${repo}`, repositoryId: repository.id, status: 'in_progress', issue: issue.number,
-    issueCreated, rootCommit: null, ruleset: null, pullRequest: null, requiredChecksActivated: false,
+    issueCreated, issueUpdated: false, rootCommit: null, ruleset: null, pullRequest: null, requiredChecksActivated: false,
     autoMerge: false, drift: [], omittedDrift: 0, managedFiles: managedEntries.map(([path]) => path)
   }
   const reference = shared ? 'TekalApp/tekal-gov#1' : '#' + issue.number
@@ -327,7 +329,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       rulesets.push({...detail, source:detail.source ?? summary.source, source_type:detail.source_type ?? summary.source_type})
     }
     const evaluation = evaluateRulesets(rulesets, repo, options.governanceAppId)
-    const existing = rulesets.filter(rule => appliesToMain(rule) || rule.name === RULESET_NAME || rule.name === CHECKS_NAME)
+    const existing = rulesets.filter(rule => appliesToMain(rule) || rule.name === RULESET_NAME || rule.name === CHECKS_NAME || rule.name === REPO_CHECKS_NAME)
     const named = rulesets.find((item:any) => item.name === RULESET_NAME)
     if (existing.length) {
       const actual = named ?? existing[0]

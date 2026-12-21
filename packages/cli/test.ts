@@ -155,3 +155,24 @@ test('checks 互通',async()=>{
   assert.equal(cli(dir,'verify','signed','context','public').status,0)
   writeFileSync(dir+'/context','{}'); assert.equal(cli(dir,'verify','signed','context','public').status,1)
 })
+
+test('attest 支持 Closes 最终交付字段并拒绝非法或未知字段',async()=>{
+  const pair=generateKeyPairSync('ed25519'), key=pair.publicKey.toCryptoKey('Ed25519',false,['verify'])
+  const path=dir+'/closes-key'; writeFileSync(path,pair.privateKey.export({format:'pem',type:'pkcs8'}),{mode:0o600})
+  const ctx={repositoryId:1,issueRepositoryId:2,issue:3,pr:4,base:'a'.repeat(64),head:'b'.repeat(64),issueDigest:'c'.repeat(64),version,risk:'high'}
+  const evidenceDigest='d'.repeat(64)
+  const evidenceDescription='交付物校验摘要'
+  const finalDelivery={
+    result:'pass' as const, releasePending:false as const, deploymentPending:false as const, crossRepositoryPending:false as const,
+    evidence:{algorithm:'SHA-256' as const,digest:evidenceDigest,description:evidenceDescription}
+  }
+  const input={...ctx,result:'pass',managedConfigVerified:true,evidence:'https://example.org/closes',
+    evidenceDigest,evidenceDescription,finalDelivery}
+  assert.equal(await attest(input,path,100,true),null)
+  const envelope=await attest(input,path,100)
+  assert.ok(envelope && await verify(envelope,key,ctx,100))
+  await assert.rejects(attest({...input,finalDelivery:{...finalDelivery,releasePending:true}},path,100))
+  await assert.rejects(attest({...input,evidenceDigest:'e'.repeat(64)},path,100))
+  await assert.rejects(attest({...input,evidenceDescription:'mismatch'},path,100))
+  await assert.rejects(attest({...input,unknownField:true},path,100))
+})

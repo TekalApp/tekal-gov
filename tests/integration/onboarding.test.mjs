@@ -178,3 +178,70 @@ test('failed revocation lookup retries a minimal signed job and rechecks', async
   assert.equal(await h.consume(h.jobs[1]), 'ack')
   assert.equal(h.github.state.checkRuns.at(-1).conclusion, 'failure')
 })
+
+test('cron drift on repo with closed onboarding issue creates one sanitized drift Task without duplicates', async t => {
+  const h = harness(t)
+  const onboardingIssue = h.github.addOnboardingIssue()
+  onboardingIssue.state = 'closed'
+  Object.assign(h.github.state.repository, {
+    size: 1, allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: false,
+    security_and_analysis: {
+      secret_scanning: { status: 'enabled' },
+      secret_scanning_push_protection: { status: 'enabled' }
+    }
+  })
+  h.github.state.alerts = true
+  h.github.state.fixes = { enabled: true, paused: false }
+  const { createHash } = await import('node:crypto')
+  const { files } = await import(pathToFileURL(`${root}/packages/core/files.ts`).href)
+  const hash = value => createHash('sha256').update(value).digest('hex')
+  const entries = []
+  for (const [path, content] of Object.entries({ 'README.md': '# demo\n', ...files('demo') })) {
+    const encoded = Buffer.from(content, 'utf8').toString('base64')
+    const blobSha = hash(Buffer.from(encoded, 'base64'))
+    h.github.state.blobs.set(blobSha, encoded)
+    entries.push({ path, mode: '100644', type: 'blob', sha: blobSha })
+  }
+  const treeSha = hash(JSON.stringify(entries))
+  h.github.state.trees.set(treeSha, entries)
+  const commitSha = hash(JSON.stringify(['seed', treeSha]))
+  h.github.state.commits.set(commitSha, { sha: commitSha, tree: { sha: treeSha }, parents: [],
+    message: 'chore(seed): 初始化基线', verification: { verified: true } })
+  h.github.state.refs.set('main', commitSha)
+  h.github.state.main = commitSha
+  h.github.state.baseTree = treeSha
+  // Inject a drifted non-managed ruleset on main.
+  h.github.state.rulesets.push({
+    id: h.github.state.nextRuleset++, name: 'Custom drifted ruleset', target: 'branch',
+    enforcement: 'active', bypass_actors: [], source: 'TekalApp/demo', source_type: 'Repository',
+    conditions: { ref_name: { include: ['refs/heads/main'], exclude: [] } },
+    rules: [{ type: 'deletion' }]
+  })
+
+  const warnings = []
+  t.mock.method(console, 'warn', line => warnings.push(line))
+
+  // First cron baseline run creates exactly one drift Task issue.
+  await worker.scheduled({ scheduledTime: 17 * 60000 }, h.env)
+  const cronJob1 = h.jobs.find(j => j.id.includes(':cron:'))
+  assert.ok(cronJob1)
+  assert.equal(await h.consume(cronJob1), 'ack')
+  const driftIssues = () => h.github.state.issues.filter(i => i.body?.includes('<!-- tekal-governance:drift:v1 -->'))
+  assert.equal(driftIssues().length, 1)
+  assert.equal(driftIssues()[0].type.name, 'Task')
+  assert.equal(driftIssues()[0].title, '治理配置漂移告警：demo')
+  assert.ok(!driftIssues()[0].body.includes('ghs_'))
+  assert.equal(warnings.length, 1)
+  const parsedLog = JSON.parse(warnings[0])
+  assert.equal(parsedLog.event, 'tekal.drift')
+  assert.ok(parsedLog.drift.includes('existing-main-protection-not-managed'))
+
+  // Second cron baseline run with identical drift performs zero duplicate issue creation or updates.
+  await worker.scheduled({ scheduledTime: (6 * 60 + 17) * 60000 }, h.env)
+  const cronJob2 = h.jobs.filter(j => j.id.includes(':cron:')).at(-1)
+  assert.notEqual(cronJob1.id, cronJob2.id)
+  const issueWritesBefore = h.github.writes.filter(w => w.path.startsWith('/repos/TekalApp/demo/issues')).length
+  assert.equal(await h.consume(cronJob2), 'ack')
+  assert.equal(driftIssues().length, 1)
+  assert.equal(h.github.writes.filter(w => w.path.startsWith('/repos/TekalApp/demo/issues')).length, issueWritesBefore)
+})

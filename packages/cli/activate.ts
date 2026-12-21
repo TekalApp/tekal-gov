@@ -15,9 +15,11 @@ function strict(rule:any){
 }
 export function bound(rules:any[],app:number){
   const checks=rules.filter(r=>r.type==='required_status_checks')
-  if(!positive(app)||checks.length!==1||!strict(checks[0])) return false
-  const entries=checks[0].parameters.required_status_checks
-  return Array.isArray(entries)&&entries.length===1&&entries[0]?.context===context&&entries[0].integration_id===app
+  if(!positive(app)||!checks.length||checks.some(c=>!strict(c)||!Array.isArray(c.parameters?.required_status_checks)||!c.parameters.required_status_checks.length)) return false
+  const entries=checks.flatMap(c=>c.parameters.required_status_checks)
+  if(entries.some(e=>!e||typeof e.context!=='string'||!e.context.trim()||!positive(e.integration_id))) return false
+  const gov=entries.filter(e=>e.context===context)
+  return gov.length===1&&gov[0].integration_id===app
 }
 export async function inspectRules(root:string,app:number,get:(path:string)=>Promise<any>){
   const path=root+'/rulesets'
@@ -52,7 +54,10 @@ export async function inspectRules(root:string,app:number,get:(path:string)=>Pro
   const baselineReady=drift.length===0
   for(const reason of full.drift) if(!drift.includes(reason)) drift.push(reason)
   const independent=details.find(r=>r.name===name)
-  const pending=!independent&&!effective.some(r=>r.type==='required_status_checks')
+  const hasGovEffective=effective.some(r=>r.type==='required_status_checks' &&
+    Array.isArray(r.parameters?.required_status_checks) &&
+    r.parameters.required_status_checks.some((e:any)=>e?.context===context))
+  const pending=!independent&&!hasGovEffective
   const active=!!independent&&full.status==='compliant'&&bound(effective,app)
   if(!pending&&!active) drift.push('rule:required_status_checks')
   return {drift,baselineReady,activation:pending?'pending':active?'active':'invalid',rulesetId:independent?.id}

@@ -1,5 +1,6 @@
 export const RULESET_NAME = 'Tekal main baseline'
 export const CHECKS_NAME = 'Tekal governance required checks'
+export const REPO_CHECKS_NAME = 'Tekal repository required checks'
 
 export type RulesetEvaluation = {
   status: 'compliant' | 'missing' | 'drift' | 'conflict'
@@ -98,6 +99,36 @@ function checksMatches(value: unknown, repo: string, appId: number): boolean {
     equal(params.required_status_checks[0], {context: 'tekal/governance', integration_id: appId})
 }
 
+function repoChecksMatches(value: unknown, repo: string): boolean {
+  if (!record(value) || value.name !== REPO_CHECKS_NAME || value.target !== 'branch' ||
+      value.enforcement !== 'active' || value.source_type !== 'Repository' ||
+      value.source !== `TekalApp/${repo}` || !equal(value.bypass_actors, []) ||
+      !equal(value.conditions, {ref_name: {include: ['refs/heads/main'], exclude: []}}) ||
+      !Array.isArray(value.rules) || value.rules.length !== 1) return false
+  const rule = value.rules[0]
+  if (!record(rule) || rule.type !== 'required_status_checks' || !record(rule.parameters) ||
+      Object.keys(rule).some(key => !['type', 'parameters'].includes(key))) return false
+  const params = rule.parameters
+  const keys = Object.keys(params)
+  if (!keys.every(key => ['strict_required_status_checks_policy', 'do_not_enforce_on_create', 'required_status_checks'].includes(key)) ||
+      params.strict_required_status_checks_policy !== true ||
+      !(params.do_not_enforce_on_create === undefined || params.do_not_enforce_on_create === false) ||
+      !Array.isArray(params.required_status_checks) || params.required_status_checks.length === 0) return false
+  const seen = new Set<string>()
+  return params.required_status_checks.every(entry => {
+    if (!record(entry)) return false
+    const entryKeys = Object.keys(entry)
+    if (entryKeys.length !== 2 || !Object.hasOwn(entry, 'context') || !Object.hasOwn(entry, 'integration_id')) return false
+    const context = entry.context
+    const integrationId = entry.integration_id
+    if (typeof context !== 'string' || !context.trim() || context !== context.trim() ||
+        context === 'tekal/governance' || seen.has(context) ||
+        typeof integrationId !== 'number' || !Number.isSafeInteger(integrationId) || integrationId <= 0) return false
+    seen.add(context)
+    return true
+  })
+}
+
 /** Evaluate fully fetched rulesets. Unknown or weakened protection is never accepted. */
 export function evaluateRulesets(rulesets: unknown[], repo: string, governanceAppId?: number): RulesetEvaluation {
   const drift: string[] = []
@@ -112,16 +143,19 @@ export function evaluateRulesets(rulesets: unknown[], repo: string, governanceAp
   if (rules.length !== rulesets.length) return {status: 'conflict', drift: ['invalid-ruleset-entry']}
   const named = rules.filter(rule => rule.name === RULESET_NAME)
   const checks = rules.filter(rule => rule.name === CHECKS_NAME)
-  if (named.length > 1 || checks.length > 1) return {status: 'conflict', drift: ['duplicate-managed-ruleset']}
-  const existing = rules.filter(rule => appliesToMain(rule) || rule.name === RULESET_NAME || rule.name === CHECKS_NAME)
+  const repoChecks = rules.filter(rule => rule.name === REPO_CHECKS_NAME)
+  if (named.length > 1 || checks.length > 1 || repoChecks.length > 1) return {status: 'conflict', drift: ['duplicate-managed-ruleset']}
+  const existing = rules.filter(rule => appliesToMain(rule) ||
+    [RULESET_NAME, CHECKS_NAME, REPO_CHECKS_NAME].includes(rule.name as string))
   if (!existing.length) return {status: 'missing', drift: []}
   const baseline = named[0]
   if (!baseline || !appliesToMain(baseline) || !baselineMatches(baseline)) {
     addDrift('existing-main-protection-not-managed')
   }
   const extra = existing.filter(rule => rule !== baseline)
-  if (extra.some(rule => rule.name !== CHECKS_NAME) ||
-      (checks.length && (!governanceAppId || !checksMatches(checks[0], repo, governanceAppId)))) {
+  if (extra.some(rule => rule.name !== CHECKS_NAME && rule.name !== REPO_CHECKS_NAME) ||
+      (checks.length && (!governanceAppId || !checksMatches(checks[0], repo, governanceAppId))) ||
+      (repoChecks.length && !repoChecksMatches(repoChecks[0], repo))) {
     addDrift('existing-main-protection-not-managed')
   }
   if (!governanceAppId && checks.length) addDrift('governance-app-id-missing')

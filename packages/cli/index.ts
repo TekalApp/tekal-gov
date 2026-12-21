@@ -4,7 +4,7 @@ import * as fs from 'node:fs'
 import {resolve,dirname} from 'node:path'
 import {execFileSync} from 'node:child_process'
 import {createPrivateKey,createPublicKey} from 'node:crypto'
-import {sign,verify,type Binding} from '../checks/acceptance.ts'
+import {sign,verify,validFinalDelivery,type Binding} from '../checks/acceptance.ts'
 import {version} from '../checks/policy.ts'
 import {exclusiveWrite,safeParent,probeSigning,cleanup} from './safety.ts'
 function check(ok:unknown,message:string): asserts ok {if(!ok) throw new Error(message)}
@@ -61,10 +61,17 @@ export function handoff(data:Record<string,string>,dest:string,dry:boolean,cwd=p
 }
 export async function attest(input:any,path:string,now:number,dry=false){
   const p={...input,issuedAt:now,expiresAt:now+1800}
-  const {result,evidence,managedConfigVerified,...context}=input
+  const {result,evidence,managedConfigVerified,evidenceDigest,evidenceDescription,finalDelivery,...context}=input
   binding(context)
   check(result==='pass' && managedConfigVerified===true && typeof evidence==='string' &&
     /^https:\/\/\S+$/.test(evidence) && JSON.stringify(p).length<=8192,'验收结论或证据无效')
+  check(evidenceDigest===undefined || (typeof evidenceDigest==='string' && /^[a-f0-9]{64}$/.test(evidenceDigest)),'证据摘要无效')
+  check(evidenceDescription===undefined || (typeof evidenceDescription==='string' &&
+    evidenceDescription.trim().length>0 && evidenceDescription.length<=500),'证据说明无效')
+  if(finalDelivery!==undefined){
+    check(validFinalDelivery(finalDelivery) && evidenceDigest===finalDelivery.evidence.digest &&
+      evidenceDescription===finalDelivery.evidence.description,'最终交付凭据无效或摘要不匹配')
+  }
   check(Number.isSafeInteger(now) && now>0 && Number.isSafeInteger(p.expiresAt),'签发时间无效')
   const fd=fs.openSync(path,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK)
   try {

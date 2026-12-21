@@ -34,7 +34,7 @@ tekal cleanup /关联工作树路径 receipt.json context.json trusted-public.pe
 
 仅独立调度者持有工作树外权限 0600 的 Ed25519 私钥。执行者不得访问。调度者从可信来源重建 checks/acceptance.ts 的 Binding，保存为 context.json。repositoryId、issueRepositoryId、issue、pr 为正整数，base、head、issueDigest 为 64 位小写十六进制，version 对应 checks/policy.ts，risk 为 low 或 high。摘要计算须使用远端相同输入和顺序。
 
-独立核实行为和受管配置后，在上述对象同层增加 result 为 pass、managedConfigVerified 为 true、evidence 为无凭据 HTTPS 证据链接，保存为 reviewed.json。CLI 只签署结论，不代替验收。禁止使用 PR 提供的上下文或公钥。
+独立核实行为和受管配置后，在上述对象同层增加 result 为 pass、managedConfigVerified 为 true、evidence 为无凭据 HTTPS 证据链接，保存为 reviewed.json。最终交付使用 `Closes #N` 时，还可在同层附带 `evidenceDigest`、`evidenceDescription` 与 `finalDelivery`（须通过 `checks/acceptance.ts` 的 `validFinalDelivery` 校验且摘要与说明完全一致）。CLI 只签署结论，不代替验收。禁止使用 PR 提供的上下文或公钥。
 
 ```sh
 tekal attest reviewed.json private.pem --dry-run
