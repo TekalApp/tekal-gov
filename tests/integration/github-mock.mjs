@@ -24,7 +24,22 @@ export function createGitHub() {
     nextIssue: 1, nextMilestone: 1, nextRuleset: 1, nextPull: 1, nextCheck: 1
   }
   const calls = [], writes = [], grants = [], installations = [], tokens = new Map()
+  const pullOverrides = new Map()
+  const memberships = new Map([
+    ['owner', { role: 'admin', state: 'active', user: { id: 55, login: 'owner', type: 'User' } }]
+  ])
+  const writeFailures = []
   let membershipFailures = 0
+
+  function matchesWriteFailure(rule, method, path) {
+    if (rule.method !== '*' && rule.method.toUpperCase() !== method.toUpperCase()) return false
+    if (rule.path instanceof RegExp) return rule.path.test(path)
+    return path === rule.path || (rule.path.endsWith('/') && path.startsWith(rule.path))
+  }
+  function takeWriteFailure(method, path) {
+    const index = writeFailures.findIndex(rule => matchesWriteFailure(rule, method, path))
+    return index < 0 ? undefined : writeFailures.splice(index, 1)[0]
+  }
 
   function record(url, init, write = false) {
     const method = init.method ?? 'GET'
@@ -45,20 +60,31 @@ export function createGitHub() {
   function issue(number) {
     return state.issues.find(item => item.number === number)
   }
-  function addComment(body, at) {
+  function addComment(body, at, user = { id: 55, login: 'owner', type: 'User' }) {
     const timestamp = new Date(at * 1000).toISOString()
     const comment = { id: state.comments.length + 1, body,
-      user: { id: 55, login: 'owner', type: 'User' },
+      user: { ...user },
       created_at: timestamp, updated_at: timestamp }
     state.comments.push(comment)
     return comment
   }
   function pull(number = 4) {
     const repository = state.repository
-    return { number, state: 'open', draft: false, title: 'docs: 更新说明', body: 'Refs #1',
+    const base = { number, state: 'open', draft: false, title: 'docs: 更新说明', body: 'Refs #1',
       user: { id: 55, login: 'owner', type: 'User' }, author_association: 'MEMBER',
       changed_files: 1, commits: 1, head: { sha: 'a'.repeat(64), ref: 'docs-update', repo: repository },
       base: { ref: 'main', sha: 'b'.repeat(64), repo: repository }, html_url: `https://example.test/pull/${number}` }
+    const override = pullOverrides.get(number)
+    if (!override) return base
+    return {
+      ...base,
+      ...override,
+      head: override.head ? { ...base.head, ...override.head } : base.head,
+      base: override.base ? { ...base.base, ...override.base } : base.base
+    }
+  }
+  function setPull(number, override) {
+    pullOverrides.set(number, override)
   }
   function addOnboardingIssue() {
     const item = { id: 1, number: 1, state: 'open', title: '治理接入：demo',
@@ -78,6 +104,11 @@ export function createGitHub() {
     const write = !['GET', 'HEAD'].includes(method)
     const root = `/repos/${ORG}/demo`
     record(url, init, write)
+
+    if (write) {
+      const injected = takeWriteFailure(method, path)
+      if (injected) return json({ message: `Injected write failure (${injected.status})` }, injected.status)
+    }
 
     // Reserved trusted App identity route for the upcoming integration.
     if (path === '/app' && method === 'GET') {
@@ -101,7 +132,9 @@ export function createGitHub() {
         membershipFailures--
         return json({ message: 'Injected membership failure' }, 503)
       }
-      return json({ role: 'admin', state: 'active', user: { id: 55, login: 'owner', type: 'User' } })
+      const login = decodeURIComponent(path.slice('/orgs/TekalApp/memberships/'.length))
+      const member = memberships.get(login)
+      return member ? json(member) : missing()
     }
     if (path === '/repositories/5') return json(state.repository)
     // Reserved for implementations that read the repository's native object format.
@@ -227,14 +260,15 @@ export function createGitHub() {
     if (path === `${root}/pulls` && method === 'POST') {
       const created = { ...body, number: state.nextPull++, state: 'open',
         head: { ref: body.head, sha: state.refs.get(body.head), repo: state.repository },
-        base: { ref: body.base, repo: state.repository },
+        base: { ref: body.base, sha: state.refs.get(body.base), repo: state.repository },
         html_url: `https://example.test/pull/${state.nextPull - 1}` }
       state.pulls.push(created)
       return json(created, 201)
     }
     const pullMatch = path.match(new RegExp(`^${root}/pulls/(\\d+)$`))
     if (pullMatch && method === 'GET') {
-      const found = Number(pullMatch[1]) === 4 ? pull(4) : state.pulls.find(item => item.number === Number(pullMatch[1]))
+      const number = Number(pullMatch[1])
+      const found = state.pulls.find(item => item.number === number) ?? (number === 4 || pullOverrides.has(number) ? pull(number) : undefined)
       return found ? json(found) : missing()
     }
     if (path === `${root}/pulls/4/commits`) {
@@ -263,6 +297,7 @@ export function createGitHub() {
     }
     throw Error(`Offline GitHub mock has no route for ${method} ${path}`)
   }
-  return { state, calls, writes, grants, installations, handle, addComment, addOnboardingIssue, pull,
-    failMemberships(count = 1) { membershipFailures = count } }
+  return { state, calls, writes, grants, installations, handle, addComment, addOnboardingIssue, pull, setPull,
+    failMemberships(count = 1) { membershipFailures = count },
+    failNextWrite(method, path, status = 500) { writeFailures.push({ method, path, status }) } }
 }
