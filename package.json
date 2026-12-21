@@ -1,0 +1,24 @@
+{
+  "name": "tekal-gov",
+  "version": "0.0.0",
+  "private": true,
+  "description": "TekalApp 组织治理规范、自动化工具与接入服务",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "services/*"
+  ],
+  "devDependencies": {
+    "@cloudflare/workers-types": "4.20260218.0",
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node run-tests.mjs",
+    "test:coverage": "node run-tests.mjs --experimental-test-coverage"
+  }
+}

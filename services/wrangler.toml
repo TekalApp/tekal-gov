@@ -1,0 +1,25 @@
+name = "tekal-governance"
+main = "index.ts"
+compatibility_date = "2025-09-01"
+[triggers]
+crons = ["2,17,32,47 * * * *"]
+[[d1_databases]]
+binding = "DB"
+database_name = "tekal-events"
+database_id = "REPLACE_WITH_D1_ID"
+[[queues.producers]]
+binding = "EVENTS"
+queue = "tekal-events"
+[[queues.consumers]]
+queue = "tekal-events"
+max_batch_size = 1
+max_concurrency = 1
+max_retries = 5
+dead_letter_queue = "tekal-failed"
+[vars]
+ORG_ID = ""
+GOV_ID = ""
+GOV_INSTALL = ""
+AUTO_ID = ""
+AUTO_INSTALL = ""
+BOT_IDS = ""

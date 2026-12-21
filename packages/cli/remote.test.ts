@@ -1,0 +1,171 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {remote} from './remote.ts'
+import {files} from '../core/files.ts'
+const repo='sample'
+const target={id:42,full_name:'TekalApp/sample',private:false,visibility:'public',default_branch:'main',
+  has_issues:true,allow_squash_merge:true,allow_merge_commit:false,allow_rebase_merge:false}
+function mock(){
+  const state={writes:0,reads:0,count:1,drift:false}
+  const env:NodeJS.ProcessEnv={TEKAL_GOVERNANCE_APP_ID:'12',TEKAL_GOVERNANCE_TOKEN:'ghs_mock1',TEKAL_AUTOMATION_TOKEN:'ghs_mock2'}
+  const request:typeof fetch=async(url,init)=>{
+    state.reads++
+    assert.equal(init?.method,'GET')
+    assert.equal(init.redirect,'error')
+    const u=new URL(String(url))
+    assert.equal(u.origin,'https://api.github.com')
+    if(u.pathname==='/installation/repositories') return Response.json({total_count:state.count,repositories:[target]})
+    const path=u.pathname.slice('/repos/TekalApp/sample'.length)
+    if(!path) return Response.json(target)
+    if(path==='/branches/main') return Response.json({commit:{sha:'a'.repeat(64)}})
+    if(path.startsWith('/contents/')){
+      assert.equal(u.searchParams.get('ref'),'a'.repeat(64))
+      const value=files(repo)[path.slice(10)]
+      return Response.json({type:'file',encoding:'base64',content:Buffer.from(state.drift?'other':value).toString('base64')})
+    }
+    assert.equal(path,'/rules/branches/main')
+    return Response.json(['deletion','non_fast_forward','required_linear_history','pull_request','required_signatures','required_status_checks'].map(type=>({
+      type,parameters:{required_review_thread_resolution:true,required_status_checks:[{context:'tekal/governance',integration_id:12}]}
+    })))
+  }
+  async function apply(name:string,g:string,a:string,event:Record<string,unknown>){
+    state.writes++
+    assert.equal(name,repo)
+    assert.equal(g,env.TEKAL_GOVERNANCE_TOKEN)
+    assert.equal(a,env.TEKAL_AUTOMATION_TOKEN)
+    assert.deepEqual(event.repository,target)
+    return {sensitive:g}
+  }
+  return {state,env,request,apply}
+}
+const args=(cmd:string,...options:string[])=>[cmd,'--repo',repo,...options]
+test('只读命令与默认预演不需要自动化令牌',async()=>{
+  const io=mock()
+  delete io.env.TEKAL_AUTOMATION_TOKEN
+  for(const cmd of ['plan','audit','verify','provision','upgrade']){
+    const result=await remote(args(cmd),io)
+    assert.ok('ok' in result && result.ok)
+  }
+  io.state.drift=true
+  const result=await remote(args('verify'),io)
+  assert.ok('failed' in result && result.failed && result.drift.includes('different:AGENTS.md'))
+  assert.equal(io.state.writes,0)
+})
+test('拒绝歧义、跨仓、通用令牌与越权',async()=>{
+  const io=mock()
+  for(const argv of [args('plan','--apply'),args('audit','--apply'),args('verify','--apply'),
+    args('upgrade','--dry-run','--apply'),['provision','--repo','../other','--apply']])
+    await assert.rejects(remote(argv,io))
+  assert.equal(io.state.reads,0)
+  io.state.count=2
+  await assert.rejects(remote(args('upgrade','--apply'),io))
+  io.env.GITHUB_TOKEN='ghs_mock'
+  delete io.env.TEKAL_GOVERNANCE_TOKEN
+  await assert.rejects(remote(args('plan'),io))
+  assert.equal(io.state.writes,0)
+})
+test('仅显式执行一次，过滤返回值及异常',async()=>{
+  const io=mock()
+  for(const cmd of ['provision','upgrade']){
+    const result=await remote(args(cmd,'--apply'),io)
+    assert.ok(!JSON.stringify(result).includes('ghs_'))
+  }
+  assert.equal(io.state.writes,2)
+  await assert.rejects(remote(args('upgrade','--apply'),{...io,apply:async()=>{throw Error('sensitive')}}),/^Error: 治理执行失败/)
+})
+test('写入预检拒绝跨域重定向，自动化令牌仅用于安装范围查询',async()=>{
+  const io=mock()
+  const original=io.request
+  const calls:string[]=[]
+  io.request=async(url,init)=>{
+    const u=new URL(String(url))
+    calls.push(u.origin)
+    assert.equal(init?.redirect,'error')
+    if(new Headers(init?.headers).get('Authorization')==='Bearer '+io.env.TEKAL_AUTOMATION_TOKEN){
+      assert.equal(u.pathname,'/installation/repositories')
+      return Response.redirect('https://example.invalid/',307)
+    }
+    return original(url,init)
+  }
+  await assert.rejects(remote(args('provision','--apply'),io))
+  assert.deepEqual(calls,Array(3).fill('https://api.github.com'))
+  assert.equal(io.state.writes,0)
+})
+test('检查绑定必须全部匹配可信 ID',async()=>{
+  const io=mock()
+  io.env.TEKAL_GOVERNANCE_APP_ID='13'
+  const result=await remote(args('verify'),io)
+  assert.ok('failed' in result && result.failed)
+  delete io.env.TEKAL_GOVERNANCE_APP_ID
+  await assert.rejects(remote(args('verify'),io))
+  const {bound}=await import('./activate.ts')
+  assert.equal(bound([{type:'required_status_checks',parameters:{required_status_checks:
+    [12,13].map(integration_id=>({context:'tekal/governance',integration_id}))}}],12),false)
+})
+function activation(fault=''){
+  const io=mock()
+  const original=io.request
+  delete io.env.TEKAL_AUTOMATION_TOKEN
+  Object.assign(io.env,{TEKAL_SUCCESS_RUN_ID:'51',TEKAL_FAILURE_RUN_ID:'52'})
+  const main='a'.repeat(64)
+  let detail:any
+  const run=(n:number)=>{
+    const head_sha=(n===51?'b':'c').repeat(64)
+    const base={repo:{id:42},sha:main,ref:'main'}
+    const head={repo:{id:fault==='fork'?99:42},sha:head_sha}
+    return {id:n,head_sha,name:'tekal/governance',app:{id:fault==='app'?88:12},
+      conclusion:n===51||fault==='positive'?'success':'failure',status:'completed',
+      output:{summary:fault==='infra'?'GitHub 数据无效':'无效 Issue 或类型'},
+      pull_requests:[{number:n,base,head}]}
+  }
+  io.request=async(url,init)=>{
+    const u=new URL(String(url))
+    assert.equal(u.origin,'https://api.github.com')
+    assert.equal(init?.redirect,'error')
+    const path=u.pathname.slice('/repos/TekalApp/sample'.length)
+    const reply=Response.json.bind(Response)
+    if(init?.method==='POST'){
+      assert.equal(path,'/rulesets')
+      io.state.writes++
+      detail={...JSON.parse(String(init.body)),id:88,source:'TekalApp/sample',source_type:'Repository'}
+      assert.deepEqual(detail.rules,[{type:'required_status_checks',parameters:{
+        strict_required_status_checks_policy:true,required_status_checks:[{context:'tekal/governance',integration_id:12}]
+      }}])
+      return reply(detail,{status:201})
+    }
+    assert.equal(init?.method,'GET')
+    if(path==='/rulesets') return reply([{id:1,name:'Tekal governance baseline'},...(detail?[detail]:[])])
+    if(path==='/rulesets/88') return reply(fault==='readback'?{...detail,enforcement:'disabled'}:detail)
+    if(path==='/rules/branches/main'){
+      const rules=await (await original(url,init)).json() as any[]
+      return reply([...rules.slice(0,-1),...(detail?.rules??[])])
+    }
+    if(path.startsWith('/check-runs/')) return reply(run(Number(path.split('/').pop())))
+    if(path.startsWith('/pulls/')) return reply(run(Number(path.split('/').pop())).pull_requests[0])
+    if(path.startsWith('/commits/')){
+      const hash=path.split('/')[2]
+      if(path.endsWith('/check-runs')) return reply({check_runs:[run(fault==='stale'?53:hash[0]==='b'?51:52)]})
+      return reply({sha:hash,commit:{verification:{verified:fault!=='unsigned',reason:'valid'}}})
+    }
+    return original(url,init)
+  }
+  return io
+}
+test('第二阶段默认只读，独立创建并回读，重复执行不写',async()=>{
+  const io=activation()
+  const result=await remote(args('activate'),io)
+  assert.ok('status' in result&&result.status==='would-create')
+  assert.equal(io.state.writes,0)
+  for(const expected of ['created','active']){
+    const r=await remote(args('activate','--apply'),io)
+    assert.ok('status' in r&&r.status===expected)
+    assert.equal(io.state.writes,1)
+  }
+})
+test('拒绝错误来源、反例、签名、过期结果与回读偏差',async()=>{
+  for(const fault of ['app','fork','positive','infra','unsigned','stale','readback']){
+    const io=activation(fault)
+    await assert.rejects(remote(args('activate','--apply'),io))
+    assert.equal(io.state.writes,fault==='readback'?1:0)
+  }
+})
