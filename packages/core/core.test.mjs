@@ -26,7 +26,7 @@ const BASE = sha('b'), TREE = sha('c'), ROOT_COMMIT = sha('d'), OLD_BLOB = sha('
 const m0 = {number:17,title:'M0',state:'open'}
 const ISSUE_MARKER = '<!-- tekal-governance:onboarding:v1 -->'
 const PR_MARKER = '<!-- tekal-governance:pull-request:v1 -->'
-const desiredSettings = {allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: false, allow_auto_merge: false}
+const desiredSettings = {allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: false, allow_auto_merge: false, delete_branch_on_merge: true}
 const repository = (extra = {}) => ({
   id: 5, name: REPO, full_name: `${ORG}/${REPO}`, owner: {login: ORG}, private: false,
   visibility: 'public', fork: false, archived: false, disabled: false, size: 1,
@@ -59,7 +59,11 @@ function harness(options = {}) {
     repo: repository(options.repo), main: options.empty ? null : {object: {sha: BASE}},
     milestones:[], issues: options.issue ? [options.issue] : [], rulesets: options.rulesets || [], pulls: [],
     issueBody: options.issue?.body, rootVerified: options.rootVerified !== false,
-    fileMatches: options.fileMatches !== false, treeTruncated: false, branch: null, ...options.state
+    fileMatches: options.fileMatches !== false, treeTruncated: false, branch: null,
+    workflow: options.workflow ?? {default_workflow_permissions:'read',can_approve_pull_request_reviews:false},
+    pvr: options.pvr !== false,
+    issueComments: [],
+    ...options.state
   }
   const calls = []
   globalThis.__coreFiles = () => options.files || {'AGENTS.md': '治理入口\n'}
@@ -94,6 +98,11 @@ function harness(options = {}) {
       state.main = {object:{sha:ROOT_COMMIT}}
       return json({commit:{sha:ROOT_COMMIT}},201)
     }
+    if (path === ROOT + '/actions/permissions/workflow') {
+      if (options.workflowError) return json({}, options.workflowError)
+      if (method === 'PUT') state.workflow = body
+      return json(state.workflow)
+    }
     if (path === ROOT + '/vulnerability-alerts') {
       if (method === 'PUT') state.alerts = true
       return state.alerts === false ? json({message:'Vulnerability alerts are disabled.'},404) : new Response(null,{status:204})
@@ -101,6 +110,14 @@ function harness(options = {}) {
     if (path === ROOT + '/automated-security-fixes') {
       if (method === 'PUT') state.fixes = true
       return json({enabled:state.fixes !== false,paused:false})
+    }
+    if (path === ROOT + '/private-vulnerability-reporting') {
+      if (options.pvrError) return json({}, options.pvrError)
+      if (method === 'PUT') {
+        if (!options.pvrReadbackFail) state.pvr = true
+        return new Response(null, {status: 204})
+      }
+      return json({enabled: state.pvr})
     }
     if (path === ROOT && method === 'GET') return json(state.repo)
     if (path === ROOT && method === 'PATCH') {
@@ -128,13 +145,22 @@ function harness(options = {}) {
       }
       state.issueBody = body.body
       const current = state.issues.find(item => item.number === 2)
-      if (current) current.body = body.body
+      if (current) {
+        current.body = body.body
+        if (body.state) current.state = body.state
+      }
       else if (body.state) state.issues.push(issue(state.issueBody, {state: body.state}))
-      return json({milestone:m0, number: 2, state: 'open', body: state.issueBody || ''})
+      return json({milestone:m0, number: 2, state: body.state ?? current?.state ?? 'open', body: state.issueBody || ''})
+    }
+    if (path === `${ROOT}/issues/2/comments` && method === 'POST') {
+      const comment = {id: state.issueComments.length + 1, ...body}
+      state.issueComments.push(comment)
+      return json(comment, 201)
     }
     if (path === `${ROOT}/rulesets` && method === 'GET') return json(state.rulesets.map(({id,name,target,enforcement})=>({id,name,target,enforcement})))
     if (path === `${ROOT}/rulesets` && method === 'POST') {
-      const created = {...body, id: 7}
+      const created = {...body, id: state.rulesets.length ? Math.max(...state.rulesets.map(r => r.id)) + 1 : 7,
+        source: state.repo.full_name, source_type: 'Repository'}
       state.rulesets.push(created)
       return json(created)
     }
@@ -195,7 +221,7 @@ test('参数、目标仓库与 PR 委派 fail closed', async t => {
   let received
   globalThis.__coreCheck = async (...args) => { received = args; return {passed: true, autoMerge: false} }
   assert.deepEqual(await reconcile(REPO, 'gov-test-value', 'auto-test-value', event), {passed: true, autoMerge: false})
-  assert.deepEqual(received, [REPO, 'gov-test-value', 'auto-test-value', 8, event])
+  assert.deepEqual(received, [REPO, 'gov-test-value', 'auto-test-value', 8, event, undefined])
   assert.equal(fetchCount, 0)
 })
 
@@ -467,9 +493,11 @@ test('PR 事件把只读解析器作为 check 第七参数', async t => {
   let received
   globalThis.__coreCheck = async (...args) => {received = args; return {passed: true, autoMerge: false}}
   const resolveReadToken = async () => 'read-test-value'
+  const revocations = async () => 0
   const event = {number: 8, pull_request: {number: 8}}
-  await reconcile(REPO, 'gov-test-value', 'auto-test-value', event, {resolveReadToken})
+  await reconcile(REPO, 'gov-test-value', 'auto-test-value', event, {resolveReadToken, revocations})
   assert.equal(received.length, 7)
+  assert.equal(received[5], revocations)
   assert.equal(received[6], resolveReadToken)
 })
 
@@ -519,6 +547,34 @@ test('保留关闭状态，识别规则参数漂移，修复安全设置并回�
   assert.equal(writes(),3)
 })
 
+test('Actions 工作流权限按需修复，读取失败保守拒绝',async t=>{
+ const rules=[{...rulesetBody(),id:7}]
+ const clean=harness({issue:issue(),rulesets:rules})
+ let active=clean.fetchMock
+ t.mock.method(globalThis,'fetch',(...args)=>active(...args))
+ await execute()
+ assert.equal(clean.calls.filter(c=>c.path===ROOT+'/actions/permissions/workflow'&&c.method==='PUT').length,0)
+ for(const workflow of [
+   {default_workflow_permissions:'write',can_approve_pull_request_reviews:false},
+   {default_workflow_permissions:'read',can_approve_pull_request_reviews:true}
+ ]) {
+   const h=harness({issue:issue(),rulesets:rules,state:{workflow}})
+   active=h.fetchMock
+   await execute()
+   const puts=h.calls.filter(c=>c.path===ROOT+'/actions/permissions/workflow'&&c.method==='PUT')
+   assert.equal(puts.length,1)
+   assert.deepEqual(puts[0].body,{default_workflow_permissions:'read',can_approve_pull_request_reviews:false})
+   assert.deepEqual(h.state.workflow,puts[0].body)
+   await execute()
+   assert.equal(h.calls.filter(c=>c.path===ROOT+'/actions/permissions/workflow'&&c.method==='PUT').length,1)
+ }
+ for(const status of [403,404]) {
+   const h=harness({issue:issue(),rulesets:rules,workflowError:status})
+   active=h.fetchMock
+   await assert.rejects(execute(),{status})
+ }
+})
+
 test('拒绝交叉使用凭据，权限不足立即停止',async t=>{
   const h = harness({deny:ROOT+'/git/blobs',fileMatches:false})
   t.mock.method(globalThis,'fetch',h.fetchMock)
@@ -546,7 +602,8 @@ test('复用旧 M0 的仓库内编号，补挂未分配的接入 Task，不重�
   await execute()
   assert.equal(h.state.issues[0].milestone.number,17)
   assert.equal(h.calls.filter(c=>c.body?.milestone).length,1)
-  assert(!h.calls.some(c=>c.method==='POST' && /milestones|issues/.test(c.path)))
+  assert(!h.calls.some(c=>c.method==='POST' && /\/(milestones|issues)$/.test(c.path)))
+  assert.equal(h.state.issueComments.length,1)
 })
 
 test('关闭的 M0 不重开、不重复创建',async t=>{
@@ -569,9 +626,9 @@ test('双规则仅接受可信 App 的独立严格检查，仍严格核验主基
     h.state.rulesets = [checks,base]
     change(checks,params,base)
     const result = await execute(REPO, {governanceAppId: appId})
-    assert.equal(result.ruleset.status,expected?'existing-and-verified':'existing-protection-preserved',String(change)+JSON.stringify(result.drift))
+    assert.equal(result.ruleset.status,expected?'baseline-and-checks-active':'existing-protection-preserved',String(change)+JSON.stringify(result.drift))
     assert.equal(result.drift.includes('existing-main-protection-not-managed'),!expected)
-    assert.equal(result.requiredChecksActivated,false)
+    assert.equal(result.requiredChecksActivated,expected)
   }
   await run(()=>{},true,123)
   await run(()=>{},false,456)
@@ -633,4 +690,68 @@ test('evaluateRulesets 兼容加严型仓库 CI 必需检查并拒绝篡改或�
     mutate(bad)
     assert.equal(evaluateRulesets([baseline, checks, bad], REPO, 123).status, 'drift', String(mutate))
   }
+})
+
+test('受管文件齐备且基线合规时自动激活必需检查并关闭接入 Issue，漂移时禁止激活', async t => {
+  const clean = harness({issue: issue(), rulesets: [{...rulesetBody(), id: 7}], fileMatches: true})
+  let active = clean.fetchMock
+  t.mock.method(globalThis, 'fetch', (...args) => active(...args))
+  const activated = await execute()
+  assert.equal(activated.status, 'active')
+  assert.equal(activated.requiredChecksActivated, true)
+  assert.equal(activated.ruleset.status, 'baseline-and-checks-active')
+  assert.equal(clean.state.rulesets.length, 2)
+  assert.equal(clean.state.rulesets[1].name, 'Tekal governance required checks')
+  assert.equal(clean.state.rulesets[1].rules[0].parameters.required_status_checks[0].integration_id, GOV_APP_ID)
+  const closePatch = clean.calls.find(c => c.method === 'PATCH' && c.path === ROOT + '/issues/2')
+  assert.equal(closePatch.body.state, 'closed')
+  assert.equal(closePatch.body.state_reason, 'completed')
+  assert.equal(clean.state.issueComments.length, 1)
+  assert.match(clean.state.issueComments[0].body, /<!-- tekal-governance:completed:v1 -->/)
+  assert.match(clean.state.issueComments[0].body, /### 已完成工作清单/)
+  assert.match(clean.state.issueComments[0].body, /- \[x\] 必需检查规则集 `Tekal governance required checks`/)
+  assert.match(clean.state.issueComments[0].body, /Ruleset ID：8/)
+
+  // Idempotent rerun does not create duplicate rulesets or completion comments.
+  const rerun = await execute()
+  assert.equal(rerun.status, 'active')
+  assert.equal(rerun.requiredChecksActivated, true)
+  assert.equal(clean.state.rulesets.length, 2)
+  assert.equal(clean.state.issueComments.length, 1)
+
+  // With missing managed files, checks ruleset must NOT be created.
+  const pending = harness({issue: issue(), rulesets: [{...rulesetBody(), id: 7}], fileMatches: false})
+  active = pending.fetchMock
+  const rPending = await execute()
+  assert.equal(rPending.status, 'needs-review')
+  assert.equal(rPending.requiredChecksActivated, false)
+  assert.equal(pending.state.rulesets.length, 1)
+  assert.equal(pending.calls.some(c => c.method === 'PATCH' && c.path === ROOT + '/issues/2' && c.body.state === 'closed'), false)
+})
+
+test('delete_branch_on_merge 与 private-vulnerability-reporting 自动开启及回读失败中止', async t => {
+  const h = harness({
+    issue: issue(), rulesets: [{...rulesetBody(), id: 7}],
+    repo: {delete_branch_on_merge: false}, pvr: false
+  })
+  let active = h.fetchMock
+  t.mock.method(globalThis, 'fetch', (...args) => active(...args))
+  await execute()
+  assert.equal(h.state.repo.delete_branch_on_merge, true)
+  assert.equal(h.state.pvr, true)
+  assert.equal(h.calls.filter(c => c.path === ROOT + '/private-vulnerability-reporting' && c.method === 'PUT').length, 1)
+
+  const readbackFail = harness({
+    issue: issue(), rulesets: [{...rulesetBody(), id: 7}],
+    pvr: false, pvrReadbackFail: true
+  })
+  active = readbackFail.fetchMock
+  await assert.rejects(execute(), /私密漏洞报告未生效/)
+
+  const pvrDenied = harness({
+    issue: issue(), rulesets: [{...rulesetBody(), id: 7}],
+    pvrError: 403
+  })
+  active = pvrDenied.fetchMock
+  await assert.rejects(execute(), {status: 403})
 })

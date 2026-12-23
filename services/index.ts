@@ -1,11 +1,10 @@
-import { reconcile } from "../packages/core/index.ts"
+import { reconcile, ReconcileError } from "../packages/core/index.ts"
 
-import { check } from "../packages/checks/index.ts"
+import { check, Blocked } from "../packages/checks/index.ts"
 import { ledger, type Database } from "./revocations.ts"
-import { ensureVerifier } from "./trust.ts"
 
 type Env = {
-  VERIFIER_PUBLIC_KEY:string, QUEUE_SECRET:string,
+  QUEUE_SECRET:string,
   GOV_ID:string, GOV_INSTALL:string, GOV_KEY:string,
   AUTO_ID:string, AUTO_INSTALL:string, AUTO_KEY:string,
   ORG_ID:string, BOT_IDS:string, WEBHOOK_SECRET:string,
@@ -29,7 +28,7 @@ const repositoryProjection=(r:any)=>({id:r.id,name:r.name,full_name:r.full_name,
   fork:r.fork,archived:r.archived,disabled:r.disabled,size:r.size,default_branch:r.default_branch})
 const criticalPR=(p:any)=>Boolean(p.comment || p.changes?.body ||
   [p.comment?.body,p.changes?.body?.from].some(v=>typeof v==="string" &&
-    (/^\/tekal (?:approve|receipt|revoke)(?: |$)/.test(v))))
+    (/^\/tekal (?:approve|approve-close|revoke)(?: |$)/.test(v))))
 
 async function jwt(id:string,pem:string) {
   const der = pem.replace(/-----[\w ]+-----|\s/g,"")
@@ -52,7 +51,7 @@ async function api(path:string,token:string,body?:object,allowMissing=false,meth
     body:body===undefined?undefined:JSON.stringify(body)
   })
   if (allowMissing && res.status===404) return null
-  if (!res.ok) throw Error("GitHub "+res.status)
+  if (!res.ok) throw Object.assign(Error("GitHub "+res.status),{status:res.status})
   return res.json()
 }
 
@@ -66,6 +65,14 @@ function driftSummary(report:any) {
     omittedDrift:Number.isSafeInteger(report.omittedDrift)&&report.omittedDrift>0?report.omittedDrift:0,
     pullRequest:Number.isSafeInteger(report.pullRequest?.number)?report.pullRequest.number:null
   }
+}
+
+function jobFailure(repo:number,job:string,stage:string,error:unknown) {
+  const safe=error instanceof Blocked || error instanceof ReconcileError
+  const value={event:'tekal.jobFailed',repository:repo,job,stage,
+    error:safe&&error instanceof Error?error.message:error instanceof Error?error.name:'Error'}
+  const status=(error as {status?:number}|null)?.status
+  return Number.isSafeInteger(status)&&status!>0?{...value,status}:value
 }
 
 async function recordDriftIssue(e:Env,repo:string,gov:string,report:any) {
@@ -175,6 +182,10 @@ async function receive(req:Request,e:Env) {
   if (!/^\d+,\d+$/.test(e.BOT_IDS)) return reply(503)
   if (!publicRepo(p.repository,e) || p.repository.fork) return reply(204)
   const repo=p.repository.id
+  if (req.headers.get("x-github-event")==="pull_request" && p.action==="closed" &&
+      p.pull_request?.merged===true && p.pull_request?.base?.ref==="main") {
+    return reply(await enqueue(e,{id:repo+":sync:"+delivery,repo,raw:"{}"})?202:413)
+  }
   const pr=p.pull_request?.number ?? (p.issue?.pull_request ? p.issue.number : undefined)
   if (pr!==undefined) {
     if (!Number.isSafeInteger(pr) || pr<1) return reply(400)
@@ -192,6 +203,13 @@ async function receive(req:Request,e:Env) {
     // Critical events keep their delivery identity even inside one coalescing window.
     const window=criticalPR(p)?delivery:Math.floor(Date.now()/10000)
     return reply(await enqueue(e,{id:repo+":pr:"+pr+":"+window,repo,raw:"{}"},10)?202:413)
+  }
+  if (req.headers.get("x-github-event")==="issue_comment" && p.action==="created" &&
+      p.comment?.body?.trim()==="/tekal sync") {
+    const u=p.comment.user
+    if(u?.type!=="User" || !Number.isSafeInteger(u.id) || u.id<1 || !/^[a-z0-9-]+$/i.test(u.login)) return reply(204)
+    const raw=JSON.stringify({comment:{user:{id:u.id,type:u.type,login:u.login}}})
+    return reply(await enqueue(e,{id:repo+":sync-cmd:"+delivery,repo,raw})?202:413)
   }
   if (req.headers.get("x-github-event")==="issue_dependencies" || p.issue || p.blocked_issue || p.blocking_issue || p.dependency || p.action==="blocked_by_added" || p.action==="blocked_by_removed") {
     if (p.comment) return reply(204)
@@ -282,7 +300,6 @@ async function processJob(e:Env,j:Job) {
   const proof=Uint8Array.from(atob(j.proof),c=>c.charCodeAt(0))
   if (!Number.isSafeInteger(j.repo) || j.repo<1 ||
       !await crypto.subtle.verify("HMAC",await queueKey(e),proof,signedData(j))) throw Error("Invalid job")
-  await ensureVerifier(e.VERIFIER_PUBLIC_KEY)
   const lock=await sql(e,`INSERT INTO deliveries VALUES (?,'running',unixepoch())
     ON CONFLICT(id) DO UPDATE SET state='running',updated=unixepoch()
     WHERE state='failed' OR (state='running' AND updated<unixepoch()-900)`,j.id)
@@ -292,32 +309,56 @@ async function processJob(e:Env,j:Job) {
     if (!done.meta.changes) throw Error("busy")
     return
   }
+  let stage='parse'
   try {
     const kind=j.id.split(":")[1]
     const event=JSON.parse(j.raw)
     if(kind==="revoke"){
+      stage='revoke'
       const pr=Number(j.id.split(":")[2])
       await recordRevocation(e,event,j.repo,pr)
       await enqueue(e,{id:j.repo+":pr:"+pr+":"+j.id.split(":")[3],repo:j.repo,raw:"{}"})
+      stage='complete'
       await sql(e,"UPDATE deliveries SET state='done',updated=unixepoch() WHERE id=?",j.id)
       return
     }
+    if(kind==="sync-cmd"){
+      stage='auth'
+      const u=event.comment?.user
+      if(u?.type!=="User" || !Number.isSafeInteger(u.id) || u.id<1 || !/^[a-z0-9-]+$/i.test(u.login)) {
+        stage='complete'
+        await sql(e,"UPDATE deliveries SET state='done',updated=unixepoch() WHERE id=?",j.id)
+        return
+      }
+      const auth=await token(e,"GOV",j.repo,{metadata:"read",members:"read"})
+      const m=await api("/orgs/TekalApp/memberships/"+encodeURIComponent(u.login),auth,undefined,true)
+      if(!m || m.role!=="admin" || m.state!=="active" || m.user?.id!==u.id) {
+        stage='complete'
+        await sql(e,"UPDATE deliveries SET state='done',updated=unixepoch() WHERE id=?",j.id)
+        return
+      }
+    }
     const legacyPR=event.pull_request?.number ?? (event.issue?.pull_request ? event.issue.number : undefined)
-    const mode=legacyPR?"pr":event.issue?"impact":kind
+    const mode=kind==="sync"||kind==="sync-cmd"?kind:legacyPR?"pr":event.issue?"impact":kind
     const access=mode==="pr"?checkAccess:mode==="scan"?listAccess:mode==="impact"?{metadata:"read"}:undefined
+    stage='token'
     const gov=await token(e,"GOV",j.repo,access)
+    stage='repository'
     const current=await api("/repositories/"+j.repo,gov)
     if (current.id!==j.repo) throw Error("repository")
     if (publicRepo(current,e) && current.fork===false && current.archived===false && !current.disabled) {
       if(access) {
+        stage=mode==='pr'?'check':'scan'
         const task=mode===kind?j:{...j,id:j.repo+":"+mode+":"+(legacyPR??Math.floor(Date.now()/60000))}
         await refresh(e,task,current,gov)
       } else {
+        stage='lease'
         const owner=crypto.randomUUID()
         if(!await acquireLease(e,j.repo,owner)) throw Error("repository lease busy")
         try {
+          stage='reconcile'
           const auto=await token(e,"AUTO",j.repo)
-          const stale=event.repository && event.repository.full_name!==current.full_name
+          const stale=kind==="sync"||kind==="sync-cmd"||(event.repository && event.repository.full_name!==current.full_name)
           const report=await reconcile(current.name,gov,auto,stale?{}:event,{
             governanceAppId:Number(e.GOV_ID),
             governanceBotId:Number(e.BOT_IDS.split(",")[0]),
@@ -335,9 +376,11 @@ async function processJob(e:Env,j:Job) {
         }
       }
     }
+    stage='complete'
     await sql(e,"UPDATE deliveries SET state='done',updated=unixepoch() WHERE id=?",j.id)
-  } catch {
+  } catch(error) {
     await sql(e,"UPDATE deliveries SET state='failed',updated=unixepoch() WHERE id=?",j.id)
+    console.warn(JSON.stringify(jobFailure(j.repo,j.id,stage,error)))
     throw Error("processing")
   }
 }

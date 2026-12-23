@@ -1,31 +1,25 @@
 import test from 'node:test'
 import {ledger} from '../../services/revocations.ts'
 import assert from 'node:assert/strict'
-import {sign,verify,digest} from './acceptance.ts'
-import {check,configureVerifier,context,primaryReference} from './index.ts'
-import {version,risk,validCommit,mergePolicy} from './policy.ts'
-const keys=await crypto.subtle.generateKey('Ed25519',false,['sign','verify'])
+import {digest} from './acceptance.ts'
+import {check,context,primaryReference} from './index.ts'
+import {version,risk,validCommit,mergePolicy,validAttributionLine,validAttributionText} from './policy.ts'
 const head='a'.repeat(64),base='b'.repeat(64)
 const repo={id:1,full_name:'TekalApp/demo',visibility:'public'}
 const p={number:4,user:{id:10},title:'修改',state:'open',draft:false,base:{repo,sha:base,ref:'main'},head:{repo,sha:head},
  body:'Refs #2',commits:1,changed_files:1,author_association:'MEMBER'}
 const issue={number:2,id:3,state:'open',title:'修改',body:'验收',type:{name:'Task'},updated_at:'today',issue_dependencies_summary:{blocked_by:0}}
 const binding={repositoryId:1,issueRepositoryId:1,issue:2,pr:4,base,head,version,
- issueDigest:await digest([3,'修改','验收','Task','today',{blocked_by:0}]),risk:'high'}
-const evidence='https://example.org/test'
-const evidenceDigest='d'.repeat(64),evidenceDescription='reviewed attachment sha256'
-const finalDelivery={result:'pass',releasePending:false,deploymentPending:false,crossRepositoryPending:false,
-  evidence:{algorithm:'SHA-256',digest:evidenceDigest,description:evidenceDescription}}
+ issueDigest:await digest([3,'修改','验收','Task','today',{blocked_by:0}]),risk:'high',closesIssue:false}
 const now=Math.floor(Date.now()/1000)
-const receipt={...binding,result:'pass',evidence,issuedAt:now,expiresAt:now+600,managedConfigVerified:true}
-const acceptance=await sign(receipt,keys.privateKey)
 const author={name:'User',email:'user@example.org'}
 const commit={author,committer:author,message:'fix: 修正',verification:{verified:true}}
-test('签名、时效及每项绑定',async()=>{
- assert(await verify(acceptance,keys.publicKey,binding))
- for(const k in binding) assert(!await verify(acceptance,keys.publicKey,{...binding,[k]:'changed'}))
- assert(!await verify({...acceptance,payload:acceptance.payload+' '},keys.publicKey,binding))
- for(const t of [now-1,now+600]) assert(!await verify(acceptance,keys.publicKey,binding,t))
+test('绑定摘要区分 version、closesIssue 与每项字段',async()=>{
+ assert.equal(version,'tekal-v4')
+ const expected=await digest(binding)
+ assert.match(expected,/^[a-f0-9]{64}$/)
+ for(const k in binding) assert.notEqual(await digest({...binding,[k]:'changed'}),expected)
+ assert.notEqual(await digest({...binding,closesIssue:true}),expected)
 })
 test('主引用解析只认可独立行，叙述可有辅助编号',()=>{
   assert.deepEqual(primaryReference('背景 #8\n关联 TekalApp/other#9\nRefs #12\n说明 /issues/10','demo'),
@@ -38,21 +32,6 @@ test('主引用解析只认可独立行，叙述可有辅助编号',()=>{
     'Closes #12\nFixes TekalApp/demo#13', 'Refs #12\nFixed https://github.com/TekalApp/demo/issues/13']) {
     assert.throws(()=>primaryReference(body,'demo'),undefined,body)
   }
-})
-test('Closes 必须由最终交付签名声明，旧凭据拒绝',async()=>{
-  const complete={...receipt,evidenceDigest,evidenceDescription,finalDelivery}
-  const proof=await sign(complete,keys.privateKey)
-  assert(await verify(proof,keys.publicKey,binding))
-  assert(await verify(acceptance,keys.publicKey,binding)) // Refs keeps the existing receipt contract.
-  for(const field of ['releasePending','deploymentPending','crossRepositoryPending']) {
-    assert(!await verify(await sign({...complete,finalDelivery:{...finalDelivery,[field]:true}},keys.privateKey),keys.publicKey,binding))
-  }
-  for(const bad of [{algorithm:'MD5',digest:evidenceDigest,description:'x'},
-    {algorithm:'SHA-256',digest:'invalid',description:'x'}, {algorithm:'SHA-256',digest:evidenceDigest,description:' '}]) {
-    assert(!await verify(await sign({...complete,finalDelivery:{...finalDelivery,evidence:bad}},keys.privateKey),keys.publicKey,binding))
-  }
-  assert(!await verify(await sign({...complete,evidenceDigest:'e'.repeat(64)},keys.privateKey),keys.publicKey,binding))
-  assert(!await verify(await sign({...receipt,version:'tekal-v2'},keys.privateKey),keys.publicKey,{...binding,version:'tekal-v2'}))
 })
 test('所有风险等级均要求所有者，禁止自动合并',()=>{
  for(const level of ['low','high']){
@@ -70,7 +49,7 @@ test('风险与署名',()=>{
  assert(!validCommit({...commit,message:'docs: 修正\nCo-authored-by: Claude'}))
  assert(!validCommit({...commit,verification:{verified:false}}))
 })
-test('#27 validCommit 对齐 CLI 署名与 trailer 校验规则',()=>{
+test('#27 validCommit 对齐署名与 trailer 校验规则',()=>{
  assert(validCommit({...commit,message:'docs: 说明 Anthropic 与 Claude 规范\n\n正文提及 Claude、Anthropic、noreply@anthropic.com 应放行'}))
  assert(validCommit({...commit,message:'feat(docs): 补充说明\r\n\r\nSigned-off-by: User <user@example.org>'}))
  assert(!validCommit({...commit,verification:{verified:false}}))
@@ -108,9 +87,47 @@ test('#27 validCommit 对齐 CLI 署名与 trailer 校验规则',()=>{
   assert(!validCommit({...commit,message:`docs: 修正\r\n${trailer}`}),`crlf:${trailer}`)
  }
 })
-test('拒绝不完整上下文和超期签发',async()=>{
- assert(!await verify(acceptance,keys.publicKey,{}))
- assert(!await verify(await sign({...receipt,expiresAt:now+1801},keys.privateKey),keys.publicKey,binding))
+test('署名归一化拒绝同形字与零宽字符并保留正常姓名',()=>{
+ for(const bad of ['Сlaude','Clаudе','Clαude','Cӏaude','Clauԁe','c\u200Blaude','c\u200Claude','c\uFEFFlaude',
+   'cl\u2060aude','cla\u00ADude','cla\u0301ude','апthropic','Ｃｌａｕｄｅ','Cl\u115Faude','Cl\u3164aude',
+   'cl\u1160aude','cl\uFFA0aude','cl\u2800aude','\u1D04laude','Ϲlaude','ϲlaude','\u03F9laude','ςlaude',
+   'claսde','clauɗe','anƭhropic','antհropic','anthropıc','claՍde','clauƊe','anƬhropic','antՀropic']) {
+  assert(!validCommit({...commit,author:{name:bad,email:'user@example.org'}}),bad)
+  assert(!validCommit({...commit,message:`docs: 修正\nCo-authored-by: ${bad}`}),bad)
+  assert(!validAttributionLine(`Co-authored-by: ${bad}`),bad)
+  assert(!validAttributionText([`Co-authored-by: ${bad}`]),bad)
+ }
+ for(const line of ['Co\u115F-authored-by: Claude','Co\u3164-authored-by: Claude']) {
+  assert(!validAttributionLine(line),line)
+  assert(!validCommit({...commit,message:`docs: 修正\n${line}`}),line)
+ }
+ assert(!validCommit({...commit,author:{name:'User',email:'cl\u200Baude@example.org'}}))
+ for(const name of ['José','Ångström','王小明','अनन्या','Idır','Naıve']) {
+  assert(validCommit({...commit,author:{name,email:'user@example.org'}}),name)
+ }
+})
+test('PR 署名形态只接受明确格式并放行普通叙述',()=>{
+ for(const line of [
+   '> Generated 报告显示 Claude 参与了排查',
+   '`Author` 字段说明，提及 Claude 时按署名规则处理',
+   '> Author: 这一行摘自规范原文',
+   '我们咨询了 Claude 的实现细节'
+ ]) assert.equal(validAttributionText([line]),true,line)
+ for(const lines of [
+   ['> Co-authored-by: Claude <noreply@anthropic.com>'],
+   ['<!-- Co-authored-by: Claude -->'],
+   ['- Co-authored-by: Claude'],
+   ['**Co-authored-by:** Claude'],
+   ['Co-authored-by:','Claude <noreply@anthropic.com>'],
+   ['🤖 Generated with Claude Code'],
+   ['Generated with Claude Code'],
+   ['Generated by Claude'],
+   ['Generated using Claude Code'],
+   ['| Co-authored-by: Claude |'],
+   ['# Co-authored-by: Claude'],
+   ['Co-authored-by:Claude'],
+   ['- Generated by Claude 的初稿经过人工重写']
+ ]) assert.equal(validAttributionText(lines),false,lines.join('\n'))
 })
 test('GitHub 取证',async t=>{
  let output,comments=[],app=21,deps=[],reads=0,move=0,admin=true,more=false
@@ -145,13 +162,11 @@ test('GitHub 取证',async t=>{
   throw Error(path)
  })
  const ctx=await context('demo','mock',4)
- const proof=await sign({...receipt,...ctx},keys.privateKey)
  const approval=owner('/tekal approve '+await digest(ctx))
- const post=owner('/tekal receipt '+JSON.stringify(proof))
  async function run(pass,match,storage=store){
   ruleReads=0
   reads=0
-  const result=await check('demo','mock','unused',4,{acceptance:proof,publicKey:keys.publicKey,revokedAt:0,owner:true},storage)
+  const result=await check('demo','mock','unused',4,{revokedAt:0,owner:true},storage)
   assert.equal(result.passed,pass,result.reason)
   assert.match(result.reason,match)
   assert.equal(output.conclusion,pass?'success':'failure')
@@ -159,13 +174,9 @@ test('GitHub 取证',async t=>{
   assert.equal(output.output.summary,result.reason)
   return result
  }
- await run(false,/公钥/)
- configureVerifier(keys.publicKey)
  await run(false,/授权/)
  comments=[approval]
- await run(false,/凭据/)
- comments.push(post)
- await run(true,/已验收/)
+ await run(true,/已授权/)
  await t.test('激活前完整预检、激活后重读及来源冲突',async()=>{
   const required=(integration_id,context='tekal/governance')=>({type:'required_status_checks',
     parameters:{required_status_checks:[{context,integration_id}]}})
@@ -174,11 +185,11 @@ test('GitHub 取证',async t=>{
   assert.match(output.output.title,/预检 · 未绑定/)
   assert.equal(reads,3)
   assert.equal(ruleReads,2)
+  comments=[]
+  await run(false,/授权/)
   comments=[approval]
-  await run(false,/凭据/)
-  comments=[approval,post]
   deps=[{id:99,state:'open'}]
-  await run(false,/^Issue 仍受阻或依赖不可见$/)
+  await run(false,/^Issue 仍受阻$/)
   assert.match(output.output.title,/未绑定/)
   deps=[]
   rulesOverride=()=>[required(22,'unrelated')]
@@ -206,13 +217,13 @@ test('GitHub 取证',async t=>{
  admin=false
  p.user.id=9
  const self=await context('demo','mock',4)
- comments=[owner('/tekal approve '+await digest(self)),owner('/tekal receipt '+JSON.stringify(await sign({...receipt,...self},keys.privateKey)))]
+ comments=[owner('/tekal approve '+await digest(self))]
  await run(false,/授权/)
  p.user.id=10
- comments=[approval,post]
+ comments=[approval]
  admin=true
  move=3
- await run(false,/提交变化/)
+ await run(false,/提交或 PR 内容已变化|PR 或 Issue 已变化/)
  move=0
  deps=[{id:99,state:'open'}]
  await run(false,/受阻/)
@@ -226,16 +237,13 @@ test('GitHub 取证',async t=>{
  p.body='Refs #2\nFixes #8'
  await run(false,/主 Issue/)
  p.body='Refs #2'
- comments=[approval,owner('/tekal receipt '+JSON.stringify(await sign({...receipt,...ctx,issuedAt:now-61,expiresAt:now-1},keys.privateKey)))]
- await run(false,/凭据/)
- comments=[approval,post]
+ comments=[approval]
  await run(false,/撤销存储/,null)
  await run(false,/撤销记录/,async()=>{throw Error()})
  await run(false,/撤销时间/,async()=>-1)
  let calls=0
  await run(false,/已撤销/,async()=>++calls===3?now:0)
- const old=await sign({...receipt,...ctx,issuedAt:now-10},keys.privateKey)
- const prior=[owner(approval.body,now-10),owner('/tekal receipt '+JSON.stringify(old),now-10)]
+ const prior=[owner(approval.body,now-10)]
  comments=[...prior,owner('/tekal revoke',now-5)]
  await run(false,/授权/)
  assert.equal(cutoff,now-5)
@@ -243,32 +251,12 @@ test('GitHub 取证',async t=>{
  await run(false,/授权/,ledger(db,1,4))
  await run(false,/撤销记录/,ledger(db,2,4))
  await run(false,/撤销记录/,ledger(db,1,5))
- comments=[approval,prior[1]]
- await run(false,/凭据/)
- comments=[approval,owner(prior[1].body)]
- await run(false,/重新签发/)
- comments=[owner(approval.body,cutoff),post]
+ comments=[owner(approval.body,cutoff)]
  await run(false,/授权/)
- comments=[approval,post]
- await run(true,/已验收/)
+ comments=[approval]
+ await run(true,/已授权/)
  comments.push(owner('/tekal revoke'))
  await run(false,/授权/)
  comments.pop()
  await run(false,/授权/)
-
-})
-test('CLI attest 与 Worker 验签互通', async()=>{
- const {attest}=await import('../cli/index.ts')
- const {generateKeyPairSync}=await import('node:crypto')
- const {mkdtempSync,writeFileSync,rmSync}=await import('node:fs')
- const dir=mkdtempSync(import.meta.dirname+'/.test-')
- try {
-  const pair=generateKeyPairSync('ed25519')
-  const path=dir+'/private'
-  writeFileSync(path,pair.privateKey.export({format:'pem',type:'pkcs8'}),{mode:0o600})
-  const proof=await attest({...binding,result:'pass',managedConfigVerified:true,evidence:receipt.evidence},path,now)
-  const key=pair.publicKey.toCryptoKey('Ed25519',false,['verify'])
-  assert(await verify(proof,key,binding,now))
-  assert(!await verify(proof,key,binding,now+1800))
- } finally {rmSync(dir,{recursive:true,force:true})}
 })

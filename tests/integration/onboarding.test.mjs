@@ -14,11 +14,8 @@ const { default: worker } = await import(pathToFileURL(`${root}/services/index.t
 
 const rsa = () => generateKeyPairSync('rsa', { modulusLength: 2048 })
   .privateKey.export({ format: 'pem', type: 'pkcs8' })
-const verifier = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])
-const verifierPem = '-----BEGIN PUBLIC KEY-----\n' +
-  Buffer.from(await crypto.subtle.exportKey('spki', verifier.publicKey)).toString('base64') +
-  '\n-----END PUBLIC KEY-----\n'
 const account = { login: 'TekalApp', id: 3 }
+const ownerUser = { id: 55, login: 'owner', type: 'User' }
 
 function harness(t) {
   const github = createGitHub()
@@ -26,7 +23,7 @@ function harness(t) {
   const jobs = [], delays = []
   const env = {
     GOV_KEY: rsa(), AUTO_KEY: rsa(), GOV_ID: '1', AUTO_ID: '2', GOV_INSTALL: '11', AUTO_INSTALL: '22',
-    VERIFIER_PUBLIC_KEY: verifierPem, QUEUE_SECRET: randomBytes(32).toString('hex'),
+    QUEUE_SECRET: randomBytes(32).toString('hex'),
     ORG_ID: '3', BOT_IDS: '101,102', WEBHOOK_SECRET: randomBytes(32).toString('hex'),
     DB: db, EVENTS: { async send(job, options) { jobs.push(structuredClone(job)); delays.push(options.delaySeconds) } }
   }
@@ -50,7 +47,7 @@ function harness(t) {
 }
 
 const repositoryPayload = (github, action = 'created') => ({ action, organization: account,
-  installation: { id: 11 }, repository: github.state.repository, sender: { id: 99, login: 'owner' } })
+  installation: { id: 11 }, repository: github.state.repository, sender: ownerUser })
 const count = (github, method, path) => github.writes.filter(call => call.method === method && call.path === path).length
 const criticalCounts = github => ({
   milestone: count(github, 'POST', '/repos/TekalApp/demo/milestones'),
@@ -61,7 +58,7 @@ const criticalCounts = github => ({
 })
 const onboarding = { milestone: 1, issue: 1, root: 1, ruleset: 1, pr: 1 }
 
-test('signed webhook → real Queue → D1 → reconcile; replay performs no GitHub writes', async t => {
+test('signed webhook → real Queue → D1 → reconcile; merge onboarding PR auto-activates checks and closes issue', async t => {
   const h = harness(t)
   assert.equal((await h.post(repositoryPayload(h.github))).status, 202)
   assert.equal(h.delays[0], 0)
@@ -70,7 +67,12 @@ test('signed webhook → real Queue → D1 → reconcile; replay performs no Git
 
   assert.equal(h.github.state.issues[0].type.name, 'Task')
   assert.equal(h.github.state.issues[0].milestone.number, 1)
+  assert.equal(h.github.state.repository.delete_branch_on_merge, true)
+  assert.equal(h.github.state.privateVulnerabilityReporting, true)
   assert.deepEqual(criticalCounts(h.github), onboarding)
+  assert.equal(h.github.state.rulesets.length, 1)
+  assert.equal(h.github.state.rulesets[0].name, 'Tekal main baseline')
+  assert.equal(h.github.state.issues[0].state, 'open')
   assert.deepEqual(h.db.rows('deliveries').map(row => row.state), ['done'])
   const contentWrites = h.github.writes.filter(call => /\/contents\/|\/git\//.test(call.path))
   assert.ok(contentWrites.length > 0)
@@ -78,10 +80,64 @@ test('signed webhook → real Queue → D1 → reconcile; replay performs no Git
   assert.ok(h.github.installations.length > 0)
   assert.ok(h.github.installations.every(app => app.id === (app.app_id === 1 ? 11 : 22)))
 
+  // Replay performs no additional GitHub writes.
   const before = h.github.calls.length
   assert.equal(await h.consume(h.jobs[0]), 'ack')
   assert.equal(h.github.calls.length, before)
   assert.deepEqual(criticalCounts(h.github), onboarding)
+
+  // Simulate Squash merging the onboarding PR into main.
+  const pr = h.github.state.pulls[0]
+  const prCommit = h.github.state.commits.get(pr.head.sha)
+  const mergedSha = 'f'.repeat(64)
+  h.github.state.commits.set(mergedSha, {
+    sha: mergedSha, tree: prCommit.tree, parents: [{ sha: pr.base.sha }],
+    message: 'chore(governance): 接入 demo (#1)', verification: { verified: true }
+  })
+  h.github.state.main = mergedSha
+  h.github.state.refs.set('main', mergedSha)
+  h.github.state.baseTree = prCommit.tree.sha
+  pr.state = 'closed'
+  pr.merged = true
+
+  assert.equal((await h.post({
+    ...repositoryPayload(h.github, 'closed'),
+    pull_request: { number: pr.number, merged: true, base: { ref: 'main' } }
+  }, 'pull_request')).status, 202)
+  assert.match(h.jobs.at(-1).id, /^5:sync:/)
+  assert.equal(h.delays.at(-1), 0)
+  assert.equal(await h.consume(), 'ack')
+
+  assert.equal(h.github.state.rulesets.length, 2)
+  const checksRuleset = h.github.state.rulesets.find(r => r.name === 'Tekal governance required checks')
+  assert.ok(checksRuleset)
+  assert.equal(checksRuleset.rules[0].parameters.required_status_checks[0].context, 'tekal/governance')
+  assert.equal(checksRuleset.rules[0].parameters.required_status_checks[0].integration_id, 1)
+  assert.equal(h.github.state.issues[0].state, 'closed')
+  assert.equal(h.github.state.issues[0].state_reason, 'completed')
+  const checkedItems = (h.github.state.issues[0].body.match(/^- \[x\] /gm) ?? []).length
+  assert.equal(checkedItems, 6)
+  assert.equal(h.github.state.issueComments.length, 1)
+  assert.equal(h.github.state.issueComments[0].issue_number, h.github.state.issues[0].number)
+  assert.match(h.github.state.issueComments[0].body, /<!-- tekal-governance:completed:v1 -->/)
+  assert.match(h.github.state.issueComments[0].body, /已完成工作清单/)
+  assert.match(h.github.state.issueComments[0].body, /Tekal governance required checks/)
+})
+
+test('admin /tekal sync issue comment triggers reconcile', async t => {
+  const h = harness(t)
+  const comment = h.github.addComment('/tekal sync', 1800000000, ownerUser)
+  assert.equal((await h.post({
+    ...repositoryPayload(h.github, 'created'),
+    issue: { number: 1 },
+    comment
+  }, 'issue_comment')).status, 202)
+  assert.match(h.jobs[0].id, /^5:sync-cmd:/)
+  assert.equal(h.delays[0], 0)
+  assert.equal(await h.consume(), 'ack')
+  assert.deepEqual(criticalCounts(h.github), onboarding)
+  assert.equal(h.github.state.repository.delete_branch_on_merge, true)
+  assert.equal(h.github.state.privateVulnerabilityReporting, true)
 })
 
 test('crash after GitHub writes retries one signed job without duplicate resources', async t => {
@@ -118,12 +174,9 @@ async function trustedCheck(t) {
   t.mock.method(Date, 'now', () => clock)
   t.mock.method(globalThis, 'setTimeout', callback => { callback(); return 0 })
   const { context } = await import(pathToFileURL(`${root}/packages/checks/index.ts`).href)
-  const { digest, sign } = await import(pathToFileURL(`${root}/packages/checks/acceptance.ts`).href)
+  const { digest } = await import(pathToFileURL(`${root}/packages/checks/acceptance.ts`).href)
   const binding = await context('demo', 'test-token', 4)
-  const envelope = await sign({ ...binding, result: 'pass', managedConfigVerified: true,
-    evidence: 'https://example.test/evidence', issuedAt: now - 22, expiresAt: now + 600 }, verifier.privateKey)
   h.github.addComment('/tekal approve ' + await digest(binding), now - 30)
-  h.github.addComment('/tekal receipt ' + JSON.stringify(envelope), now - 20)
   const base = { ...repositoryPayload(h.github), issue: { number: 4, pull_request: {} } }
   assert.equal((await h.post({ ...base, comment: h.github.state.comments[0] }, 'issue_comment')).status, 202)
   assert.equal(h.delays.at(-1), 10)
@@ -185,6 +238,7 @@ test('cron drift on repo with closed onboarding issue creates one sanitized drif
   onboardingIssue.state = 'closed'
   Object.assign(h.github.state.repository, {
     size: 1, allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: false,
+    delete_branch_on_merge: true,
     security_and_analysis: {
       secret_scanning: { status: 'enabled' },
       secret_scanning_push_protection: { status: 'enabled' }
@@ -192,6 +246,7 @@ test('cron drift on repo with closed onboarding issue creates one sanitized drif
   })
   h.github.state.alerts = true
   h.github.state.fixes = { enabled: true, paused: false }
+  h.github.state.privateVulnerabilityReporting = true
   const { createHash } = await import('node:crypto')
   const { files } = await import(pathToFileURL(`${root}/packages/core/files.ts`).href)
   const hash = value => createHash('sha256').update(value).digest('hex')

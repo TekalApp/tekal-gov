@@ -1,12 +1,6 @@
-import {digest,verify,validFinalDelivery,type Binding} from './acceptance.ts'
-import {risk,mergePolicy,validCommit,version} from './policy.ts'
+import {digest} from './acceptance.ts'
+import {risk,mergePolicy,validCommit,validAttributionText,version} from './policy.ts'
 
-// Call once from trusted Worker startup with a pinned Ed25519 public key.
-let pinned:CryptoKey|undefined
-export function configureVerifier(key:CryptoKey) {
-  if (pinned || key.type!=='public' || key.algorithm.name!=='Ed25519') throw Error('Invalid verifier configuration')
-  pinned=key
-}
 const sha = (s:string)=>typeof s==='string' && /^[a-f0-9]{64}$/.test(s)
 const name='tekal/governance'
 const org='TekalApp'
@@ -26,7 +20,7 @@ export function primaryReference(body:string,repo:string) {
   need(!closing.test(extra),'正文仅允许主 Issue 行包含关闭指令')
   return {source,issue,closes:closingLine}
 }
-class Blocked extends Error {}
+export class Blocked extends Error {}
 function need(ok:unknown,message:string):asserts ok {
   if(!ok) throw new Blocked(message)
 }
@@ -89,6 +83,8 @@ function client(repo:string,token:string,n:number,resolveReadToken?:ResolveReadT
       sha(p.base.sha) && p.head.sha!==p.base.sha,'需开放的非草稿 PR、main 和 SHA-256')
     const body=String(p.body??'')
     const {source,issue,closes}=primaryReference(body,repo)
+    need(validAttributionText([String(p.title??'')]) && validAttributionText(body.split(/\r?\n/)),
+      'PR 标题或正文包含禁止署名')
     const issueRoot='/repos/'+org+'/'+source
     const ir=source===repo?p.base.repo:await api(issueRoot)
     need(ir.full_name===org+'/'+source && ir.visibility==='public' && id(ir.id),'Issue 仓库无效')
@@ -97,8 +93,12 @@ function client(repo:string,token:string,n:number,resolveReadToken?:ResolveReadT
     need(id(i.id)&&i.number===issue && !i.pull_request && i.state==='open' && i.body?.trim() &&
       ['Task','Bug','Feature','Design','Spike'].includes(i.type?.name),'无效 Issue 或类型')
     const deps=await api(path+'/dependencies/blocked_by?per_page=100')
-    need(Array.isArray(deps) && deps.every(d=>id(d.id)&&d.state==='closed') &&
-      (!i.issue_dependencies_summary || i.issue_dependencies_summary.blocked_by===deps.length),'Issue 仍受阻或依赖不可见')
+    need(Array.isArray(deps) && deps.every(d=>id(d.id)&&(d.state==='open'||d.state==='closed')),'依赖不可见')
+    const open=deps.filter(d=>d.state==='open')
+    need(open.length===0,'Issue 仍受阻')
+    const summary=i.issue_dependencies_summary
+    need(summary===undefined||summary===null || (Number.isSafeInteger(summary.blocked_by)&&summary.blocked_by>=0&&
+      summary.blocked_by<=open.length),'依赖不可见')
     const commits=await api(pull+'/commits?per_page=100')
     need(commits.length===p.commits && commits.at(-1)?.sha===p.head.sha &&
       commits.every((c:any)=>sha(c.sha)&&validCommit(c.commit)),'提交不完整、签名或署名不合规')
@@ -115,15 +115,9 @@ function client(repo:string,token:string,n:number,resolveReadToken?:ResolveReadT
   }
   return {root,pull,api,current,collect}
 }
-function publicBinding(binding:Binding & {closesIssue:boolean}) {
-  const {closesIssue,...rest}=binding
-  void closesIssue
-  return rest
-}
 export async function context(repo:string,token:string,n:number,resolveReadToken?:ResolveReadToken) {
   const c=client(repo,token,n,resolveReadToken)
-  const {closesIssue,...binding}=await c.collect(await c.current())
-  return binding
+  return await c.collect(await c.current())
 }
 // Trusted service dependency, never supplied by a webhook. Zero means read only.
 export type RevocationStore = (repositoryId:number, pr:number, observedAt:number)=>Promise<number>
@@ -134,13 +128,12 @@ export async function check(repo:string, governanceToken:string, automationToken
   const {api,root,current,collect}=client(repo,governanceToken,number,resolveReadToken)
   const first=await current()
   const head=first.head.sha
-  const run=await api(root+'/check-runs','POST',{name,head_sha:head,status:'in_progress'})
+  const run=await api(root+'/check-runs','POST',{name,head_sha:head,status:'in_progress',
+    external_id:'repo:'+first.base.repo.id+':pr:'+number})
   need(id(run.id),'缺少检查 ID')
   let requiredCheckBound:boolean|null=null
   let passed=false,reason='GitHub 数据无效'
   try {
-    need(pinned,'缺少可信公钥')
-    const key=pinned
     need(run.name===name && run.head_sha===head && id(run.app?.id),'检查来源异常')
     async function rules() {
       const rules=await api(root+'/rules/branches/main?per_page=100')
@@ -163,8 +156,9 @@ export async function check(repo:string, governanceToken:string, automationToken
     }
     const initialBinding=await rules()
     if(!initialBinding) requiredCheckBound=false
-    const {closesIssue,...binding}=await collect(first)
-    const command='/tekal approve '+await digest(binding)
+    const binding=await collect(first)
+    const bindingDigest=await digest(binding)
+    const command=(binding.closesIssue?'/tekal approve-close ':'/tekal approve ')+bindingDigest
     let cutoff=0
     async function syncRevocations(observedAt=0) {
       need(typeof revocations==='function','缺少可信撤销存储')
@@ -176,11 +170,10 @@ export async function check(repo:string, governanceToken:string, automationToken
     }
     async function evidence() {
       const comments=await api(root+'/issues/'+number+'/comments?per_page=100')
-      let approvedAt=0,postedAt=0,raw=''
-      const receipt='/tekal receipt '
+      let approvedAt=0
       for(const c of comments) {
         if(c.user?.type!=='User'|| !id(c.user.id) || !c.created_at || c.created_at!==c.updated_at ||
-          !(c.body===command || c.body==='/tekal revoke' || c.body?.startsWith(receipt))) continue
+          !(c.body===command || c.body==='/tekal revoke')) continue
         let m:any
         try { m=await api('/orgs/'+org+'/memberships/'+encodeURIComponent(c.user.login)) }
         catch(e) { if(e instanceof Blocked && (e as Blocked & {status?:number}).status===404) continue
@@ -189,37 +182,30 @@ export async function check(repo:string, governanceToken:string, automationToken
         const at=Math.floor(Date.parse(c.created_at)/1000)
         need(id(at),'所有者评论时间无效')
         if(c.body==='/tekal revoke') await syncRevocations(at)
-        else if(c.body===command) approvedAt=Math.max(approvedAt,at)
-        else {postedAt=at;raw=c.body.slice(receipt.length)}
+        else approvedAt=Math.max(approvedAt,at)
       }
       await syncRevocations()
-      need(mergePolicy(binding.risk,approvedAt>cutoff).allowed,'需所有者授权主 Issue 和本次变更，评论 '+command)
-      need(postedAt>cutoff,'需撤销后重新发布验收凭据')
-      let envelope
-      try { envelope=JSON.parse(raw) } catch { throw new Blocked('验收凭据格式无效') }
-      need(await verify(envelope,key,binding),'缺少有效的所有者验收凭据')
-      const signed=JSON.parse(envelope.payload)
-      need(!closesIssue || validFinalDelivery(signed.finalDelivery),
-        'Closes 需可信签发者绑定最终交付、无待验事项及证据摘要')
-      const issuedAt=signed.issuedAt
-      need(issuedAt>cutoff,'撤销后须重新签发凭据')
-      return {envelope,validAfter:Math.min(approvedAt,postedAt,issuedAt)}
+      need(mergePolicy(binding.risk,approvedAt>cutoff).allowed,
+        binding.closesIssue
+          ? 'Closes 需所有者确认最终交付（无待发布/待部署/待跨仓验证），评论 '+command
+          : '需所有者授权主 Issue 和本次变更，评论 '+command)
+      return {approvedAt}
     }
     const proof=await evidence()
     const latest=await current()
     need(latest.head.sha===head && latest.base.sha===first.base.sha &&
-      await digest(await publicBinding(await collect(latest)))===await digest(binding),'PR 或 Issue 已变化')
-    need(await digest(await evidence())===await digest(proof),'凭据变化')
+      await digest(await collect(latest))===bindingDigest,'PR 或 Issue 已变化')
+    need((await evidence()).approvedAt===proof.approvedAt,'授权状态变化')
     need(await rules()===initialBinding,'检查期间绑定变化，请重检')
     requiredCheckBound=initialBinding
     const final=await current()
     await syncRevocations()
-    need(proof.validAfter>cutoff,'验收已撤销')
+    need(proof.approvedAt>cutoff,'授权已撤销')
     need(final.base.repo.id===binding.repositoryId && final.head.sha===head && final.base.sha===binding.base && final.base.ref==='main' &&
-      final.state==='open' && final.draft===false && final.body===first.body && final.title===first.title &&
-      await verify(proof.envelope,key,binding),'提交变化或凭据过期')
+      final.state==='open' && final.draft===false && final.body===first.body && final.title===first.title,
+      '提交或 PR 内容已变化')
     passed=true
-    reason=binding.risk+(requiredCheckBound?' · 已验收，main 已绑定本 App，仅所有者手动合并':' · 已验收，仅供激活验证，main 未绑定必需检查')
+    reason=binding.risk+(requiredCheckBound?' · 已授权，main 已绑定本 App，仅所有者手动合并':' · 已授权，main 未绑定必需检查')
   } catch(e) { if(e instanceof Blocked) reason=e.message }
   const status=requiredCheckBound===false?'预检 · 未绑定':requiredCheckBound===true?'已绑定本 App':'绑定未确认'
   await api(root+'/check-runs/'+run.id,'PATCH',{status:'completed',conclusion:passed?'success':'failure',

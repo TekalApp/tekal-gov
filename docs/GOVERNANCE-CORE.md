@@ -1,7 +1,7 @@
 # 离线核心规则
 
 - 适用仓库：TekalApp/tekal-gov；治理规则版本：tekal-v1。
-- 完整规范由 TekalApp/tekal-gov 维护。正式引用必须固定版本及完整提交 SHA；尚未回填固定 SHA 时，不得执行远端治理脚本。
+- 完整规范由 TekalApp/tekal-gov 维护，固定版本为 v0.1.0，提交为 f2a034d5ed764cb80dc92aca5e4ce1d96f2b285e52124d490572f6fa8ca6204e。尚未回填固定 SHA 时，人工与 AI 操作者不得从本仓发起远端治理操作；治理服务自身执行的巡检与受管文件分发不受此限。
 - 每个 PR 关联一个主 Issue；跨仓引用使用完整仓库名。先核实 Issue、依赖、授权、验收条件及允许修改的文件范围。
 - 主会话负责范围与协调；执行者只在授权范围内修改并报告实际自测；验收须独立核对行为和证据。小任务精简分工，高风险任务分离角色。
 - 工作树保持整洁；临时材料放 staging 对应 Issue 目录，仅 staging/README.md 可进入 Git。实验材料默认放 staging，正式保留时再纳入 experiments。

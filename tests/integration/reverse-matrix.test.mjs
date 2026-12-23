@@ -15,14 +15,10 @@ const { reconcile } = await import(pathToFileURL(`${root}/packages/core/index.ts
 const { files } = await import(pathToFileURL(`${root}/packages/core/files.ts`).href)
 const { desiredRuleset } = await import(pathToFileURL(`${root}/packages/core/policy.ts`).href)
 const { context } = await import(pathToFileURL(`${root}/packages/checks/index.ts`).href)
-const { digest, sign } = await import(pathToFileURL(`${root}/packages/checks/acceptance.ts`).href)
+const { digest } = await import(pathToFileURL(`${root}/packages/checks/acceptance.ts`).href)
 
 const rsa = () => generateKeyPairSync('rsa', { modulusLength: 2048 })
   .privateKey.export({ format: 'pem', type: 'pkcs8' })
-const verifier = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])
-const verifierPem = '-----BEGIN PUBLIC KEY-----\n' +
-  Buffer.from(await crypto.subtle.exportKey('spki', verifier.publicKey)).toString('base64') +
-  '\n-----END PUBLIC KEY-----\n'
 const account = { login: 'TekalApp', id: 3 }
 const ownerUser = { id: 55, login: 'owner', type: 'User' }
 const externalUser = { id: 77, login: 'external-user', type: 'User' }
@@ -34,7 +30,7 @@ function harness(t) {
   const jobs = [], delays = []
   const env = {
     GOV_KEY: rsa(), AUTO_KEY: rsa(), GOV_ID: '1', AUTO_ID: '2', GOV_INSTALL: '11', AUTO_INSTALL: '22',
-    VERIFIER_PUBLIC_KEY: verifierPem, QUEUE_SECRET: randomBytes(32).toString('hex'),
+    QUEUE_SECRET: randomBytes(32).toString('hex'),
     ORG_ID: '3', BOT_IDS: '101,102', WEBHOOK_SECRET: randomBytes(32).toString('hex'),
     DB: db, EVENTS: { async send(job, options) { jobs.push(structuredClone(job)); delays.push(options.delaySeconds) } }
   }
@@ -77,7 +73,7 @@ function assertOnlyCheckAndTokenWrites(writes) {
   assert.deepEqual(unexpected, [])
 }
 
-function seedInitializedRepo(github, filesMap) {
+function seedInitializedRepo(github, filesMap, options = {}) {
   github.addOnboardingIssue()
   Object.assign(github.state.repository, {
     size: 1,
@@ -85,6 +81,7 @@ function seedInitializedRepo(github, filesMap) {
     allow_merge_commit: false,
     allow_rebase_merge: false,
     allow_auto_merge: false,
+    delete_branch_on_merge: true,
     security_and_analysis: {
       secret_scanning: { status: 'enabled' },
       secret_scanning_push_protection: { status: 'enabled' }
@@ -92,6 +89,7 @@ function seedInitializedRepo(github, filesMap) {
   })
   github.state.alerts = true
   github.state.fixes = { enabled: true, paused: false }
+  github.state.privateVulnerabilityReporting = true
 
   const entries = []
   for (const [path, content] of Object.entries(filesMap)) {
@@ -108,13 +106,13 @@ function seedInitializedRepo(github, filesMap) {
     tree: { sha: treeSha },
     parents: [],
     message: 'chore(seed): 初始化基线',
-    verification: { verified: true }
+    verification: { verified: options.verified !== false }
   })
   github.state.main = commitSha
   github.state.baseTree = treeSha
   github.state.refs.set('main', commitSha)
 
-  const baseline = {
+  const baseline = options.ruleset ?? {
     ...desiredRuleset(),
     id: github.state.nextRuleset++,
     source: github.state.repository.full_name,
@@ -130,14 +128,14 @@ function readReport(body) {
   return JSON.parse(match[1])
 }
 
-async function createValidEvidence(now, repo = 'demo', pr = 4) {
+async function createValidCommands(repo = 'demo', pr = 4) {
   const binding = await context(repo, 'test-token', pr)
-  const approveCommand = '/tekal approve ' + await digest(binding)
-  const envelope = await sign({
-    ...binding, result: 'pass', managedConfigVerified: true,
-    evidence: 'https://example.test/evidence', issuedAt: now - 15, expiresAt: now + 600
-  }, verifier.privateKey)
-  return { binding, approveCommand, receiptCommand: '/tekal receipt ' + JSON.stringify(envelope) }
+  const bindingDigest = await digest(binding)
+  return {
+    binding,
+    approveCommand: '/tekal approve ' + bindingDigest,
+    approveCloseCommand: '/tekal approve-close ' + bindingDigest
+  }
 }
 
 // --- Reverse Test #12: external contributor attempts to trigger write operations ---
@@ -149,11 +147,11 @@ test('#12 external contributor commands cannot write revocations, escalate grant
   t.mock.method(Date, 'now', () => now * 1000)
   t.mock.method(globalThis, 'setTimeout', callback => { callback(); return 0 })
 
-  const { approveCommand, receiptCommand } = await createValidEvidence(now)
+  const { approveCommand, approveCloseCommand } = await createValidCommands()
   const base = { ...repositoryPayload(h.github.state.repository, 'created', externalUser),
     issue: { number: 4, pull_request: {} } }
 
-  for (const [offset, body] of [[0, approveCommand], [5, receiptCommand], [10, '/tekal revoke']]) {
+  for (const [offset, body] of [[0, approveCommand], [5, approveCloseCommand], [10, '/tekal revoke']]) {
     const comment = h.github.addComment(body, now - 30 + offset, externalUser)
     assert.equal((await h.post({ ...base, comment }, 'issue_comment')).status, 202)
     assert.equal(await h.consume(), 'ack')
@@ -162,6 +160,17 @@ test('#12 external contributor commands cannot write revocations, escalate grant
     assertNoPrivilegedGrants(h.github.grants)
     assertOnlyCheckAndTokenWrites(h.github.writes)
   }
+
+  // Non-PR /tekal sync from external contributor must not escalate grants or write anything.
+  const syncComment = h.github.addComment('/tekal sync', now, externalUser)
+  assert.equal((await h.post({
+    ...repositoryPayload(h.github.state.repository, 'created', externalUser),
+    issue: { number: 1 },
+    comment: syncComment
+  }, 'issue_comment')).status, 202)
+  assert.equal(await h.consume(), 'ack')
+  assertNoPrivilegedGrants(h.github.grants)
+  assertOnlyCheckAndTokenWrites(h.github.writes)
 
   // Also ensure fork PR metadata with external author association fails safely with zero privileged writes.
   h.github.setPull(4, {
@@ -199,16 +208,15 @@ test('#12 external non-command comment, fork repo event, and non-admin repo acti
   assert.equal(h.db.rows('revocations').length, 0)
 })
 
-test('#12 positive control: legitimate admin approval and receipt pass tekal/governance', async t => {
+test('#12 positive control: legitimate admin approval passes tekal/governance', async t => {
   const h = harness(t)
   h.github.addOnboardingIssue()
   const now = 1800000000
   t.mock.method(Date, 'now', () => now * 1000)
   t.mock.method(globalThis, 'setTimeout', callback => { callback(); return 0 })
 
-  const { approveCommand, receiptCommand } = await createValidEvidence(now)
+  const { approveCommand } = await createValidCommands()
   const approve = h.github.addComment(approveCommand, now - 30, ownerUser)
-  h.github.addComment(receiptCommand, now - 20, ownerUser)
   const payload = {
     ...repositoryPayload(h.github.state.repository, 'created', ownerUser),
     issue: { number: 4, pull_request: {} },
@@ -261,6 +269,7 @@ test('#18 reconcile POST /pulls 500 writes sanitized failed report, keeps baseli
   const recovered = await reconcile('demo', govToken, autoToken, { action: 'upgrade' }, options)
   assert.equal(recovered.status, 'needs-review')
   assert.equal(recovered.pullRequest.state, 'created')
+  assert.equal(recovered.requiredChecksActivated, false)
   assert.equal(github.state.issues.length, 1)
   assert.equal(github.state.pulls.length, 1)
   assert.equal(github.writes.filter(w => w.method === 'POST' && w.path === '/repos/TekalApp/demo/issues').length, 0)
@@ -313,4 +322,34 @@ test('#18 reconcile managed file conflict aborts before any blob, tree, commit, 
   )
   assert.deepEqual(forbidden, [])
   assert.deepEqual(github.state.rulesets, [baselineSnapshot])
+})
+
+test('#18 reconcile never auto-activates required checks when main commit is unverified or ruleset drifted', async t => {
+  const unverified = createGitHub()
+  installFetchGuard(unverified.handle)
+  t.after(() => installFetchGuard(noNetwork))
+  seedInitializedRepo(unverified, { 'README.md': '# demo\n', ...files('demo') }, { verified: false })
+  const r1 = await reconcile('demo', 'ghs_gov_unv', 'ghs_auto_unv', {}, { governanceAppId: 1, governanceBotId: 101 })
+  assert.equal(r1.requiredChecksActivated, false)
+  assert.equal(r1.status, 'needs-review')
+  assert.ok(r1.drift.includes('existing-main-commit-unverified'))
+  assert.equal(unverified.state.rulesets.length, 1)
+  assert.equal(unverified.state.issues[0].state, 'open')
+
+  const drifted = createGitHub()
+  installFetchGuard(drifted.handle)
+  seedInitializedRepo(drifted, { 'README.md': '# demo\n', ...files('demo') }, {
+    ruleset: {
+      id: drifted.state.nextRuleset++, name: 'Custom drifted', target: 'branch',
+      enforcement: 'active', bypass_actors: [], source: 'TekalApp/demo', source_type: 'Repository',
+      conditions: { ref_name: { include: ['refs/heads/main'], exclude: [] } },
+      rules: [{ type: 'deletion' }]
+    }
+  })
+  const r2 = await reconcile('demo', 'ghs_gov_drf', 'ghs_auto_drf', {}, { governanceAppId: 1, governanceBotId: 101 })
+  assert.equal(r2.requiredChecksActivated, false)
+  assert.equal(r2.status, 'needs-review')
+  assert.ok(r2.drift.includes('existing-main-protection-not-managed'))
+  assert.equal(drifted.state.rulesets.length, 1)
+  assert.equal(drifted.state.issues[0].state, 'open')
 })

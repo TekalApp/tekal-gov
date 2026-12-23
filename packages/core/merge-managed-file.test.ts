@@ -53,13 +53,13 @@ test('settings 结构化合并不丢失用户及 attribution 扩展',()=>{
   const result=mergeManagedFile('tekal-app','.claude/settings.json',current)
   assert.equal(result.status,'update')
   assert.deepEqual(JSON.parse(result.content!),{
-    permissions:{allow:['Read']},attribution:{commit:'',pr:'',custom:'keep'},theme:'dark'
+    permissions:{allow:['Read']},attribution:{commit:'',pr:'',sessionUrl:false,custom:'keep'},theme:'dark'
   })
   assert.deepEqual(mergeManagedFile('tekal-app','.claude/settings.json',result.content!),{status:'unchanged'})
 })
 
 test('settings 语义相同不重排格式',()=>{
-  const current='{"attribution":{"pr":"","commit":""},"custom":true}'
+  const current='{"attribution":{"pr":"","commit":"","sessionUrl":false},"custom":true}'
   assert.deepEqual(mergeManagedFile('tekal-gov','.claude/settings.json',current),{status:'unchanged'})
 })
 
