@@ -188,10 +188,26 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       issue.body = updated.body
       if (shouldClose) {
         if (typeof updated.state === 'string') issue.state = updated.state
+        let milestoneNote = ''
+        const msNumber = issue.milestone?.number
+        if (typeof msNumber === 'number' && Number.isSafeInteger(msNumber) && msNumber > 0) {
+          const ms = await api(`${root}/milestones/${msNumber}`, governanceToken)
+          if (typeof ms?.title === 'string' && /^M0(?:$|[\s:：-])/.test(ms.title) && ms.state === 'open') {
+            const openInMs = (await all(`${root}/issues?milestone=${msNumber}&state=open`))
+              .filter((item:any) => !item.pull_request && item.state === 'open' && item.number !== issue.number)
+            if (openInMs.length === 0) {
+              const closedMs = await api(`${root}/milestones/${msNumber}`, governanceToken, 'PATCH', {state: 'closed'})
+              requireValue(closedMs?.state === 'closed', 'M0 里程碑关闭未生效')
+              milestoneNote = `\n里程碑 \`${ms.title}\`（#${msNumber}）已同步自动关闭。`
+            } else {
+              milestoneNote = `\n里程碑 \`${ms.title}\`（#${msNumber}）仍有 ${openInMs.length} 个未关闭 Issue，保持开放。`
+            }
+          }
+        }
         const confirmBody = `${COMPLETED_MARKER}\n` +
           `✅ 仓库治理同步与必需检查激活已全部完成（${ORG}/${repo}，仓库 ID \`${report.repositoryId}\`）。\n\n` +
           `### 已完成工作清单\n\n${renderChecklist(report)}\n\n` +
-          '本接入 Issue 已自动关闭为 `completed`。'
+          `本接入 Issue 已自动关闭为 \`completed\`。${milestoneNote}`
         await api(`/repos/${ORG}/${repo}/issues/${issue.number}/comments`, governanceToken, 'POST', {body: confirmBody})
       }
     }

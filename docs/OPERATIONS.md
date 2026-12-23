@@ -23,7 +23,7 @@
 3. 在 GitHub 网页审核并在接入 PR 点击 **Squash and merge**。
 4. PR 合入 `main` 后，Worker 收到 `pull_request`（`closed`、`merged: true`、`base.ref: main`）事件，立即执行同步：
    - 确认基线合规、主提交签名有效、受管文件全部齐备且无开放受管 PR 后，自动创建 `Tekal governance required checks`（绑定 `tekal/governance` 与 Governance App ID `6322664`）。
-   - 自动将接入 Issue 标记为 `completed` 关闭并回填终态 JSON 报告。
+   - 自动将接入 Issue 标记为 `completed` 关闭，若 `M0` 里程碑下已无其他开放 Issue 则同步自动关闭 `M0`，并发表完成确认评论与完整工作清单。
 
 > 任一环节存在漂移（例如非受管规则集、未签名主提交或受管文件冲突）时，Worker **不会**自动激活必需检查，也不会自动关闭接入 Issue，避免锁死仓库。
 

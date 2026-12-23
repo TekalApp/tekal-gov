@@ -176,7 +176,22 @@ export function createGitHub() {
         return json(milestone, 201)
       }
     }
-    if (path === `${root}/issues` && method === 'GET') return json(state.issues)
+    const milestoneMatch = path.match(new RegExp(`^${root}/milestones/(\\d+)$`))
+    if (milestoneMatch) {
+      const item = state.milestones.find(m => m.number === Number(milestoneMatch[1]))
+      if (!item) return missing()
+      if (method === 'PATCH') Object.assign(item, body)
+      return json(item)
+    }
+    if (path === `${root}/issues` && method === 'GET') {
+      const wantState = url.searchParams.get('state')
+      const wantMilestone = url.searchParams.get('milestone')
+      const rows = state.issues.filter(item =>
+        (!wantState || wantState === 'all' || item.state === wantState) &&
+        (!wantMilestone || item.milestone?.number === Number(wantMilestone))
+      )
+      return json(rows)
+    }
     if (path === `${root}/issues` && method === 'POST') {
       const role = tokens.get((init.headers?.Authorization ?? '').replace('Bearer ', ''))
       const appMeta = role === 'GOV'
