@@ -14,33 +14,27 @@
 ## 流程一：GitHub 网页端 / API 建仓（全自动）
 
 1. 在 `TekalApp` 组织下创建 **Public、非 fork、SHA-256 对象格式、默认分支 `main` 的空仓**（不要勾选自动生成 README / `.gitignore` / License，也不要自建 `.github/ISSUE_TEMPLATE/`，以继承 `TekalApp/.github` 的五类原生表单）。
-2. Worker 收到 `repository.created` 后自动完成第一阶段接入：
+2. Worker 收到 `repository.created` 后自动完成全部接入流程（新建空仓初始接入 PR 属于 `TekalApp/tekal-gov#52` 记录的已批准受限例外，无需所有者手动点击）：
    - 创建或复用里程碑 `M0 组织治理搭建与新仓自动接入` 与接入 Task 单 `治理接入：<repo>`（含脱敏 JSON 报告）。
    - 由 `tekal-automation` 创建经过 GitHub 验证的签名根提交（`README.md`）。
-   - 自动对齐全部仓库设置、安全开关与 Actions 权限（含 `delete_branch_on_merge` 与 `private-vulnerability-reporting`）。
+   - 自动对齐全部仓库设置、安全开关与 Actions 权限（含 `delete_branch_on_merge` 与 `private-vulnerability-reporting`；写后 `GET` 回读支持短暂有界重试以兼容 GitHub 最终一致性延迟）。
    - 创建基线规则集 `Tekal main baseline`（禁删、禁强推、线性历史、需 PR、需解决讨论、仅 Squash、需签名）。
-   - 创建受管文件接入 PR `chore(governance): 接入 <repo>`（6 个受管文件，引用 `Refs #<接入Issue>`）。
-3. 在 GitHub 网页审核并在接入 PR 点击 **Squash and merge**。
-4. PR 合入 `main` 后，Worker 收到 `pull_request`（`closed`、`merged: true`、`base.ref: main`）事件，立即执行同步：
-   - 确认基线合规、主提交签名有效、受管文件全部齐备且无开放受管 PR 后，自动创建 `Tekal governance required checks`（绑定 `tekal/governance` 与 Governance App ID `6322664`）。
-   - 自动将接入 Issue 标记为 `completed` 关闭，若 `M0` 里程碑下已无其他开放 Issue 则同步自动关闭 `M0`，并发表完成确认评论与完整工作清单。
-
-> 任一环节存在漂移（例如非受管规则集、未签名主提交或受管文件冲突）时，Worker **不会**自动激活必需检查，也不会自动关闭接入 Issue，避免锁死仓库。
+   - 创建受管文件接入 PR `chore(governance): 接入 <repo>`（6 个受管文件，引用 `Refs #<接入Issue>`），在确认仅含初始 `README.md` 且无非受管漂移后由 `tekal-automation` 执行绑定 `sha` 的自动 Squash 合并，并回读核验 `main` 引用、`tree.sha`、单父提交与 `verification.verified === true`。
+   - 核验通过后立即自动创建 `Tekal governance required checks`（绑定 `tekal/governance` 与 Governance App ID `6322664`），并将接入 Issue 标记为 `completed` 关闭（若 `M0` 里程碑下已无其他开放 Issue 则同步自动关闭 `M0`）及发表完成确认评论与完整工作清单。
+3. 若为**存量非空仓、共享三仓（`tekal-app`/`.github`/`tekal-gov`）、已关闭接入单后的升级 PR**，或任一环节存在漂移（例如非受管规则集、未签名主提交、受管文件冲突或合并提交签名未通过回读），Worker **不会**自动合并、**不会**自动激活必需检查，也不会自动关闭接入 Issue，须按常规流程审核并评论 `/tekal approve <摘要>` 后手动 Squash 合并。
 
 ## 流程二：本地 `gh` 命令直接操作（零新增命令）
 
 ### 日常建仓与接入（驱动 Worker）
 
 ```sh
-# 1. 创建公开 SHA-256 空仓（自动触发 Worker 完成第一阶段接入）
+# 1. 创建公开 SHA-256 空仓（自动触发 Worker 单步完成全部接入、自动 Squash 合并与必需检查激活）
 gh api -X POST /orgs/TekalApp/repos \
   -f name=<repo> -f visibility=public -f hash_algorithm=sha256 -F auto_init=false
 
-# 2. 查看并 Squash 合并自动生成的接入 PR（合并后自动激活必需检查并关单）
-gh pr list -R TekalApp/<repo>
-gh pr merge <pr号> -R TekalApp/<repo> --squash
-
-# 3. 可选：在任意开放 Issue 评论 /tekal sync，手动触发管理员核验同步
+# 2. 可选：核验接入单与规则集终态，或在任意开放 Issue 评论 /tekal sync 手动触发管理员核验同步
+gh issue list -R TekalApp/<repo> --state all
+gh api /repos/TekalApp/<repo>/rulesets
 gh issue comment <issue号> -R TekalApp/<repo> --body "/tekal sync"
 ```
 

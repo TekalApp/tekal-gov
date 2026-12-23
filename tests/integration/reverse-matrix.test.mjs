@@ -570,3 +570,73 @@ test('#18 reconcile rejects forged upgrade issue marker before any writes when o
   )
   assert.deepEqual(github.writes, [])
 })
+
+test('#18 reconcile never auto-merges onboarding PR for non-empty repo, shared repo, closed-issue upgrade PR, or unverified merge readback', async t => {
+  const options = { governanceAppId: 1, governanceBotId: 101 }
+
+  // 1. Non-empty repo (extra file src/app.ts on main) must never auto-merge.
+  const nonEmpty = createGitHub()
+  installFetchGuard(nonEmpty.handle)
+  t.after(() => installFetchGuard(noNetwork))
+  seedInitializedRepo(nonEmpty, { 'README.md': '# demo\n', 'src/app.ts': 'export const ok = true\n' })
+  const rNonEmpty = await reconcile('demo', 'ghs_gov_ne', 'ghs_auto_ne', {}, options)
+  assert.equal(rNonEmpty.autoMerge, false)
+  assert.equal(rNonEmpty.requiredChecksActivated, false)
+  assert.equal(rNonEmpty.pullRequest.state, 'created')
+  assert.equal(nonEmpty.writes.filter(w => /\/merge$/.test(w.path)).length, 0)
+
+  // 2. Shared repo (.github) must never auto-merge.
+  const shared = createGitHub()
+  const sharedRoot = '/repos/TekalApp/.github'
+  const sharedHandler = async (url, init) => {
+    const u = new URL(url)
+    if (u.pathname === '/repos/TekalApp/tekal-gov' && (init.method ?? 'GET') === 'GET') {
+      return Response.json({
+        id: 1, name: 'tekal-gov', full_name: 'TekalApp/tekal-gov', owner: account,
+        private: false, visibility: 'public', fork: false, archived: false, disabled: false
+      })
+    }
+    if (u.pathname === '/repos/TekalApp/tekal-gov/issues/1' && (init.method ?? 'GET') === 'GET') {
+      return Response.json({
+        id: 1, number: 1, state: 'open', title: '组织初始化',
+        body: '<!-- tekal-governance:onboarding:v1 -->\ninit', type: { name: 'Task' },
+        user: { id: 101, login: 'tekal-governance[bot]', type: 'Bot' },
+        performed_via_github_app: { id: 1, slug: 'tekal-governance' }
+      })
+    }
+    const rewritten = new URL(url)
+    if (rewritten.pathname === sharedRoot || rewritten.pathname.startsWith(sharedRoot + '/')) {
+      rewritten.pathname = '/repos/TekalApp/demo' + rewritten.pathname.slice(sharedRoot.length)
+    }
+    return shared.handle(rewritten, init)
+  }
+  Object.assign(shared.state.repository, { name: '.github', full_name: 'TekalApp/.github' })
+  installFetchGuard(sharedHandler)
+  const rShared = await reconcile('.github', 'ghs_gov_sh', 'ghs_auto_sh', {}, options)
+  assert.equal(rShared.autoMerge, false)
+  assert.equal(rShared.requiredChecksActivated, false)
+  assert.equal(rShared.pullRequest.state, 'created')
+  assert.equal(shared.writes.filter(w => /\/merge$/.test(w.path)).length, 0)
+
+  // 3. Closed onboarding issue upgrade PR must never auto-merge.
+  const closed = createGitHub()
+  installFetchGuard(closed.handle)
+  seedInitializedRepo(closed, { 'README.md': '# demo\n', ...legacyV1Fixture('TekalApp/demo') })
+  closed.state.issues[0].state = 'closed'
+  const rClosed = await reconcile('demo', 'ghs_gov_cl', 'ghs_auto_cl', { action: 'upgrade' }, options)
+  assert.equal(rClosed.autoMerge, false)
+  assert.equal(rClosed.pullRequest.state, 'created')
+  assert.equal(closed.writes.filter(w => /\/merge$/.test(w.path)).length, 0)
+
+  // 4. Unverified merge commit read-back aborts before activating checks or closing onboarding issue.
+  const unverifiedMerge = createGitHub()
+  unverifiedMerge.state.mergeVerified = false
+  installFetchGuard(unverifiedMerge.handle)
+  await assert.rejects(
+    reconcile('demo', 'ghs_gov_um', 'ghs_auto_um', {}, options),
+    /自动合并提交签名或内容未通过回读核验/
+  )
+  assert.equal(unverifiedMerge.state.rulesets.length, 1)
+  assert.equal(unverifiedMerge.state.rulesets[0].name, 'Tekal main baseline')
+  assert.equal(unverifiedMerge.state.issues[0].state, 'open')
+})

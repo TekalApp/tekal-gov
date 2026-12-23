@@ -53,7 +53,7 @@ type Report = {
   repository:string, repositoryId:number, status:string, issue:number, issueCreated:boolean,
   issueUpdated:boolean,
   rootCommit:string|null, ruleset:Record<string, unknown>|null, pullRequest:Record<string, unknown>|null,
-  requiredChecksActivated:boolean, autoMerge:false, drift:string[], omittedDrift:number,
+  requiredChecksActivated:boolean, autoMerge:boolean, drift:string[], omittedDrift:number,
   managedFiles:string[], error?:string
 }
 
@@ -129,7 +129,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     else report.omittedDrift++
   }
   let mainVerified = false
-  let managedPrepared = false
+  let managedSynced = false
   let settingsVerified = false
   function renderChecklist(report:Report) {
     const hasDrift = (value:string) => report.drift.includes(value)
@@ -141,10 +141,10 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       !hasDrift('existing-main-protection-not-managed') && !hasDrift('ruleset-readback-mismatch')
     const baselineNote = report.ruleset?.id ? `（Ruleset ID：${report.ruleset.id}）` : ''
     const hasManagedDrift = report.drift.some(item => item.startsWith('managed-file:'))
-    const managedOk = managedPrepared && !hasManagedDrift && report.pullRequest === null
+    const managedOk = managedSynced && !hasManagedDrift && report.pullRequest === null
     const prNote = report.pullRequest?.number
       ? `（PR #${report.pullRequest.number}${typeof report.pullRequest.url === 'string' ? ` ${report.pullRequest.url}` : ''}）`
-      : ''
+      : (managedOk && report.autoMerge ? '（已自动 Squash 合并）' : '')
     const checksOk = report.requiredChecksActivated === true
     const checksNote = report.ruleset?.checksId
       ? `（Ruleset ID：${report.ruleset.checksId}）`
@@ -253,7 +253,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
   if (preflightRef) requireValue(sha256(preflightRef?.object?.sha), '仓库不是 SHA-256')
   else requireValue(repository.size === 0 && repository.default_branch === 'main', 'main 缺失且不能确认是空仓')
   const initialIssueBody = `${ISSUE_MARKER}\n# 治理接入：${repo}\n\n` +
-    '本 Issue 由 Tekal governance 自动维护。接入期间禁止自动合并；受管文件 PR 合并后自动激活必需检查并关单。\n\n' +
+    '本 Issue 由 Tekal governance 自动维护。新建空仓初始接入 PR 在核验无漂移后将自动 Squash 合并、激活必需检查并关单；非空仓或存在漂移时仍须人工审核。\n\n' +
     `${CHECKLIST_START}\n` +
     '- [ ] 核对仓库身份、公开性、非 fork、非归档与 SHA-256 对象格式\n' +
     '- [ ] 主分支 `main` 签名提交核验\n' +
@@ -359,14 +359,25 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     if (issue.state !== 'open') await findOpenUpgradeIssue()
     const base = await reconcileRepository()
     mainVerified = true
-    const tree = await prepareTree(base.treeSha)
-    managedPrepared = true
+    const tree = await prepareTree(base.treeSha, !shared && issue.state === 'open' && base.initialRoot)
     await reconcileSettings()
     settingsVerified = true
     const rulesetState = await reconcileRuleset()
     report.managedFiles = tree.changed.length ? tree.changed.map(entry => entry.path) : []
     for (const path of tree.changed.map(entry => entry.path)) addDrift(report, `managed-file:${path}`)
-    await reconcilePull(base.sha, tree.treeSha, tree.changed.length > 0)
+    const hasNonFileDrift = report.omittedDrift > 0 || report.drift.some(item => !item.startsWith('managed-file:'))
+    const allowAutoMerge = !shared &&
+      issue.state === 'open' &&
+      options.governanceAppId !== undefined &&
+      base.initialRoot === true &&
+      tree.initialTreeOnly === true &&
+      rulesetState.compliant === true &&
+      !rulesetState.hasChecks &&
+      !hasNonFileDrift &&
+      tree.changed.length > 0
+    await reconcilePull(base.sha, tree.treeSha, tree.changed.length > 0, allowAutoMerge)
+    managedSynced = report.managedFiles.length === 0 && report.pullRequest === null &&
+      !report.drift.some(item => item.startsWith('managed-file:'))
     if (issue.state !== 'open' && tree.changed.length === 0 && report.pullRequest === null &&
       !report.drift.some(item => item.startsWith('managed-file:'))) {
       const openUpgrade = await findOpenUpgradeIssue()
@@ -386,7 +397,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     } else if (rulesetState.compliant && !rulesetState.hasChecks &&
       options.governanceAppId !== undefined &&
       report.drift.length === 0 && report.omittedDrift === 0 &&
-      tree.changed.length === 0 && report.pullRequest === null) {
+      report.managedFiles.length === 0 && report.pullRequest === null) {
       const createdChecks = await api(`${root}/rulesets`, governanceToken, 'POST', desiredChecksRuleset(options.governanceAppId))
       requireValue(Number.isSafeInteger(createdChecks?.id) && createdChecks.id > 0, '必需检查规则集创建响应无效')
       const actualChecks = await api(`${root}/rulesets/${createdChecks.id}`)
@@ -439,7 +450,17 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     if (report.rootCommit || initializedHere) requireValue(commit.verification?.verified === true && commit.parents?.length === 0,
       '根提交签名或父提交验证失败')
     if (!report.rootCommit && commit.verification?.verified !== true) addDrift(report, 'existing-main-commit-unverified')
-    return {sha: ref.object.sha as string, treeSha: commit.tree.sha as string}
+    return {sha: ref.object.sha as string, treeSha: commit.tree.sha as string,
+      initialRoot: initializedHere && commit.verification?.verified === true}
+  }
+
+  async function retryReadback<T>(read:() => Promise<T>, ok:(value:T) => boolean, attempts = 3, delayMs = 200):Promise<T> {
+    let value = await read()
+    for (let i = 1; i < attempts && !ok(value); i++) {
+      await new Promise(resolve => setTimeout(resolve, delayMs))
+      value = await read()
+    }
+    return value
   }
 
   async function reconcileSettings() {
@@ -450,7 +471,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     requireValue(repository.security_and_analysis, '无法读取安全配置')
     if (!matches(repository) || !secure(repository)) {
       await api(root, governanceToken, 'PATCH', {...desired, security_and_analysis:security})
-      const updated = await api(root)
+      const updated = await retryReadback(() => api(root), data => matches(data) && secure(data))
       requireValue(matches(updated) && secure(updated), '仓库配置未生效')
     }
     const pvr = root + '/private-vulnerability-reporting'
@@ -458,7 +479,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     requireValue(typeof pvrStatus?.enabled === 'boolean', '无法读取私密漏洞报告配置')
     if (!pvrStatus.enabled) {
       await api(pvr, governanceToken, 'PUT')
-      pvrStatus = await api(pvr, governanceToken)
+      pvrStatus = await retryReadback(() => api(pvr, governanceToken), data => data?.enabled === true)
     }
     requireValue(pvrStatus?.enabled === true, '私密漏洞报告未生效')
     const actions = root + '/actions/permissions/workflow'
@@ -469,7 +490,9 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     if (workflow.default_workflow_permissions!==workflowDesired.default_workflow_permissions ||
         workflow.can_approve_pull_request_reviews!==workflowDesired.can_approve_pull_request_reviews) {
       await api(actions, governanceToken, 'PUT', workflowDesired)
-      workflow = await api(actions, governanceToken)
+      workflow = await retryReadback(() => api(actions, governanceToken), data =>
+        data?.default_workflow_permissions===workflowDesired.default_workflow_permissions &&
+        data?.can_approve_pull_request_reviews===workflowDesired.can_approve_pull_request_reviews)
     }
     requireValue(workflow?.default_workflow_permissions===workflowDesired.default_workflow_permissions &&
       workflow?.can_approve_pull_request_reviews===workflowDesired.can_approve_pull_request_reviews,
@@ -477,14 +500,15 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     const alerts = root + '/vulnerability-alerts'
     if (await api(alerts, governanceToken, 'GET', undefined, true) === false) {
       await api(alerts, governanceToken, 'PUT')
-      requireValue(await api(alerts) === true, 'Dependabot 告警未生效')
+      const alertsEnabled = await retryReadback(() => api(alerts, governanceToken, 'GET', undefined, true), data => data === true)
+      requireValue(alertsEnabled === true, 'Dependabot 告警未生效')
     }
     const fixes = root + '/automated-security-fixes'
     let status = await api(fixes)
     requireValue(typeof status?.enabled === 'boolean', '无法读取安全更新配置')
     if (!status.enabled || status.paused) {
       await api(fixes, governanceToken, 'PUT')
-      status = await api(fixes)
+      status = await retryReadback(() => api(fixes), data => data?.enabled === true && data?.paused === false)
     }
     requireValue(status?.enabled === true && status.paused === false, 'Dependabot 安全更新未生效')
   }
@@ -527,13 +551,27 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     return {rulesets: [actual], compliant: verified, hasChecks: false}
   }
 
-  async function prepareTree(baseTree:string) {
+  async function prepareTree(baseTree:string, checkInitialTree:boolean) {
     const base = await api(`${root}/git/trees/${baseTree}?recursive=1`, automationToken)
     requireValue(base?.sha === baseTree && !base.truncated && Array.isArray(base.tree), '基础文件树不完整')
     const existing = new Map<string, any>()
     for (const entry of base.tree) {
       requireValue(typeof entry.path === 'string' && !existing.has(entry.path), '基础文件树无效')
       existing.set(entry.path, entry)
+    }
+    let initialTreeOnly = false
+    if (checkInitialTree) {
+      if (base.tree.length === 0) {
+        initialTreeOnly = true
+      } else if (base.tree.length === 1 && base.tree[0].path === 'README.md' &&
+        base.tree[0].type === 'blob' && ['100644', '100755'].includes(base.tree[0].mode) && sha256(base.tree[0].sha)) {
+        const blob = await api(`${root}/git/blobs/${base.tree[0].sha}`, automationToken)
+        requireValue(blob?.sha === base.tree[0].sha && typeof blob.content === 'string', '基础 Blob 读取失败')
+        let decoded:string
+        try { decoded = new TextDecoder('utf-8', {fatal: true, ignoreBOM: false}).decode(Uint8Array.from(atob(blob.content.replace(/\s/g, '')), c => c.charCodeAt(0))) }
+        catch { throw Error('基础 Blob 不是有效 UTF-8') }
+        initialTreeOnly = decoded === '# ' + repo + '\n'
+      }
     }
     const pending:{path:string, mode:string, content:string}[] = []
     const deletions:{path:string, mode:string}[] = []
@@ -585,13 +623,34 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     for (const item of deletions) {
       changed.push({path: item.path, mode: item.mode, type: 'blob', sha: null})
     }
-    if (!changed.length) return {treeSha: baseTree, changed}
+    if (!changed.length) return {treeSha: baseTree, changed, initialTreeOnly}
     const tree = await api(`${root}/git/trees`, automationToken, 'POST', {base_tree: baseTree, tree: changed})
     requireValue(sha256(tree?.sha) && !tree.truncated && Array.isArray(tree.tree), '受管文件树无效')
-    return {treeSha: tree.sha as string, changed}
+    return {treeSha: tree.sha as string, changed, initialTreeOnly}
   }
 
-  async function reconcilePull(baseSha:string, treeSha:string, changed:boolean) {
+  async function autoMergeOnboardingPull(number:number, head:string, baseSha:string, treeSha:string) {
+    const merged = await api(`${root}/pulls/${number}/merge`, automationToken, 'PUT', {
+      merge_method: 'squash',
+      sha: head,
+      commit_title: `chore(governance): 接入 ${repo} (#${number})`,
+      commit_message: `Refs ${reference}`
+    })
+    requireValue(merged?.merged === true && sha256(merged?.sha), '新仓接入 PR 自动合并未生效')
+    const afterRef = await api(`${root}/git/ref/heads/main`, automationToken)
+    requireValue(afterRef?.object?.sha === merged.sha, '自动合并后 main 引用不匹配')
+    const mergedCommit = await api(`${root}/git/commits/${merged.sha}`, automationToken)
+    requireValue(mergedCommit?.sha === merged.sha && sha256(mergedCommit.sha) && mergedCommit.tree?.sha === treeSha &&
+      Array.isArray(mergedCommit.parents) && mergedCommit.parents.length === 1 &&
+      mergedCommit.parents[0]?.sha === baseSha && mergedCommit.verification?.verified === true,
+      '自动合并提交签名或内容未通过回读核验')
+    report.drift = report.drift.filter(item => !item.startsWith('managed-file:'))
+    report.managedFiles = []
+    report.pullRequest = null
+    report.autoMerge = true
+  }
+
+  async function reconcilePull(baseSha:string, treeSha:string, changed:boolean, allowAutoMerge:boolean) {
     const branchHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', encode([baseSha, treeSha]))),
       byte => byte.toString(16).padStart(2, '0')).join('')
     const branch = `tekal/governance-${branchHash.slice(0, 16)}`
@@ -599,7 +658,8 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     const managedPulls = open.filter(pull => typeof pull.body === 'string' && pull.body.includes(PR_MARKER))
     if (managedPulls.length) {
       requireValue(managedPulls.length === 1, '存在重复受管 PR')
-      await reusePull(managedPulls[0], baseSha, treeSha, changed)
+      const activePull = await reusePull(managedPulls[0], baseSha, treeSha, changed)
+      if (allowAutoMerge && activePull) await autoMergeOnboardingPull(activePull.number, activePull.head, baseSha, treeSha)
       return
     }
     if (!changed) return
@@ -608,7 +668,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     const prTitle = isUpgrade ? `chore(governance): 同步 ${repo} 受管文件` : `chore(governance): 接入 ${repo}`
     const body = isUpgrade
       ? `${PR_MARKER}\nRefs ${prRef}\n\n由 Tekal governance 管理的受管文件同步变更。必须人工审核，禁止自动合并。\n`
-      : `${PR_MARKER}\nRefs ${prRef}\n\n由 Tekal governance 管理的接入变更。必须人工审核，禁止自动合并。\n`
+      : `${PR_MARKER}\nRefs ${prRef}\n\n由 Tekal governance 管理的新仓初始接入变更；新建空仓核验无漂移后将自动 Squash 合并并激活必需检查，否则须人工审核。\n`
 
     let ref = await api(`${root}/git/ref/heads/${branch}`, automationToken, 'GET', undefined, true)
     let head:string
@@ -635,7 +695,8 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     const racedManaged = raced.filter(pull => typeof pull.body === 'string' && pull.body.includes(PR_MARKER))
     if (racedManaged.length) {
       requireValue(racedManaged.length === 1, '存在重复受管 PR')
-      await reusePull(racedManaged[0], baseSha, treeSha, true)
+      const activePull = await reusePull(racedManaged[0], baseSha, treeSha, true)
+      if (allowAutoMerge && activePull) await autoMergeOnboardingPull(activePull.number, activePull.head, baseSha, treeSha)
       return
     }
     let pull:Pull
@@ -648,13 +709,15 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       const retry = (await all(`${root}/pulls?state=open&base=main`, automationToken)) as Pull[]
       const found = retry.find(item => typeof item.body === 'string' && item.body.includes(PR_MARKER))
       requireValue(found, 'PR 创建冲突且无法复用')
-      await reusePull(found, baseSha, treeSha)
+      const activePull = await reusePull(found, baseSha, treeSha)
+      if (allowAutoMerge && activePull) await autoMergeOnboardingPull(activePull.number, activePull.head, baseSha, treeSha)
       return
     }
-    await recordPull(pull, branch, head)
+    const createdPull = await recordPull(pull, branch, head)
+    if (allowAutoMerge) await autoMergeOnboardingPull(createdPull.number, createdPull.head, baseSha, treeSha)
   }
 
-  async function reusePull(pull:Pull, baseSha:string, treeSha:string, changed = true) {
+  async function reusePull(pull:Pull, baseSha:string, treeSha:string, changed = true):Promise<{number:number, head:string} | null> {
     requireValue(pull.state === 'open' && pull.base?.ref === 'main' &&
       typeof pull.head?.ref === 'string' && /^tekal\/governance-[a-f0-9]{16}$/.test(pull.head.ref) &&
       pull.head?.repo?.id === repository.id && sha256(pull.head?.sha), '已有受管 PR 与目标不一致')
@@ -666,14 +729,16 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       report.pullRequest = {number: pull.number, url: pull.html_url, state: 'needs-rebase', head: pull.head.sha,
         base: commit.parents[0].sha, recovery: '保留已有 PR 和分支；人工审查并快进更新分支后再重试，禁止强推'}
       addDrift(report, `existing-pull-base-or-tree-changed:${pull.number}`)
-      return
+      return null
     }
     report.pullRequest = {number: pull.number, url: pull.html_url, state: 'existing', head: pull.head.sha}
+    return {number: pull.number, head: pull.head.sha}
   }
-  async function recordPull(pull:Pull, branch:string, head:string) {
+  async function recordPull(pull:Pull, branch:string, head:string):Promise<{number:number, head:string}> {
     requireValue(Number.isSafeInteger(pull?.number) && pull.number > 0 && pull.state === 'open' &&
       pull.base?.ref === 'main' && pull.head?.ref === branch && pull.head?.repo?.id === repository.id &&
       pull.head?.sha === head && sha256(head), '治理 PR 响应无效')
     report.pullRequest = {number: pull.number, url: pull.html_url, state: 'created', head}
+    return {number: pull.number, head}
   }
 }

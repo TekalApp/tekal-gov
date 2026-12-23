@@ -29,6 +29,7 @@
 - 默认每个 PR 关联一个主 Issue。中间 PR 用 `Refs #12`，仅合并即完成交付的最终 PR 可用 `Closes #12`。跨仓写全名，如 `Refs TekalApp/tekal-gov#12`。最终合并记录保留引用。
 - main 禁止强推和删除。初始化后仅经 PR Squash 合并。解决全部审核讨论，确认有效 Issue、依赖解除、受管文件完整、逐提交检查和独立验收通过。必需检查绑定 Governance App，无常规绕过。
 - 所有风险等级均由所有者通过 GitHub 评论授权（`Refs` 用 `/tekal approve <摘要>`，`Closes` 用 `/tekal approve-close <摘要>`）后手动合并，自动合并关闭。所有者在当前对话中针对具体仓库与 PR 编号直接发出一次性明确授权后，可由 AI 代理代执行标准 `gh pr comment` 审批评论与 `gh pr merge --squash --delete-branch`（合并前须确认全部必需检查通过，严禁 `--admin`、`--auto` 及任何间接或常驻授权）。功能、修复、重构须所有者确认。治理、安全、权限、依赖、部署变更须明确批准。外部贡献须人工审核。混合变更按最高风险处理，无法判定时禁止自动合并。
+- **已批准治理例外（新建空仓初始接入 PR）**：仅限 `TekalApp` 下新建空公开 SHA-256 仓库（非共享三仓 `tekal-app`/`.github`/`tekal-gov`、接入 Issue 处于 `open`、已提供 `governanceAppId`、基线规则集 `Tekal main baseline` 合规且 `Tekal governance required checks` 尚未激活、`main` 仅有经核验的 0 父签名根提交且文件树为空或仅含初始 `README.md`、无非受管文件漂移）的初始受管文件接入 PR，经所有者批准（`TekalApp/tekal-gov#52`）免手动点击并由 `tekal-automation` 自动 Squash 合并（显式绑定 `merge_method: "squash"` 与 `sha: head`）；合并后必须回读核验 `main` 引用、`tree.sha`、单父提交与 `verification.verified === true`，通过后立即激活 `Tekal governance required checks` 并关闭接入 Issue 与 `M0`。任一条件不满足、存量非空仓、升级同步 PR 或日常 PR 均保持禁止自动合并；撤销该例外仅需在 `TekalApp/tekal-gov` 关闭 `allowAutoMerge`。
 
 ## 必须覆盖的反向测试
 

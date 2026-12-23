@@ -22,7 +22,7 @@ const {reconcile, evaluateRulesets} = await import('./index.ts')
 
 const ORG = 'TekalApp', REPO = 'demo', ROOT = '/repos/TekalApp/demo'
 const sha = char => char.repeat(64)
-const BASE = sha('b'), TREE = sha('c'), ROOT_COMMIT = sha('d'), OLD_BLOB = sha('e'), NEW_TREE = sha('f'), HEAD = sha('1'), ADVANCED = sha('2')
+const BASE = sha('b'), TREE = sha('c'), ROOT_COMMIT = sha('d'), OLD_BLOB = sha('e'), NEW_TREE = sha('f'), HEAD = sha('1'), ADVANCED = sha('2'), MERGED_COMMIT = sha('3')
 const m0 = {number:17,title:'M0',state:'open'}
 const ISSUE_MARKER = '<!-- tekal-governance:onboarding:v1 -->'
 const PR_MARKER = '<!-- tekal-governance:pull-request:v1 -->'
@@ -65,6 +65,8 @@ function harness(options = {}) {
     issueComments: [],
     ...options.state
   }
+  let pvrPutDone = false
+  let pvrLagLeft = options.pvrReadbackLag ?? 0
   const calls = []
   globalThis.__coreFiles = () => options.files || {'AGENTS.md': '治理入口\n'}
   globalThis.__coreRetiredPaths ??= []
@@ -116,8 +118,13 @@ function harness(options = {}) {
     if (path === ROOT + '/private-vulnerability-reporting') {
       if (options.pvrError) return json({}, options.pvrError)
       if (method === 'PUT') {
+        pvrPutDone = true
         if (!options.pvrReadbackFail) state.pvr = true
         return new Response(null, {status: 204})
+      }
+      if (pvrPutDone && pvrLagLeft > 0) {
+        pvrLagLeft--
+        return json({enabled: false})
       }
       return json({enabled: state.pvr})
     }
@@ -203,12 +210,19 @@ function harness(options = {}) {
       return json(commit({sha: HEAD, tree: {sha: NEW_TREE}, parents: [{sha: state.main?.object?.sha || ROOT_COMMIT}],
         message: 'chore(governance): 同步受管文件', verification: {verified: true}}))
     }
+    if (path === `${ROOT}/git/commits/${MERGED_COMMIT}` && method === 'GET') {
+      return json(commit({sha: MERGED_COMMIT, tree: {sha: NEW_TREE}, parents: [{sha: ROOT_COMMIT}],
+        message: 'chore(governance): 接入 demo (#3)', verification: {verified: state.mergeVerified !== false}}))
+    }
     if (path === `${ROOT}/git/trees` && method === 'POST') {
       return json({sha: body.base_tree ? NEW_TREE : TREE, truncated: false, tree: []})
     }
     if (path === `${ROOT}/git/trees/${TREE}` && method === 'GET') {
       const tree = state.tree || (state.fileMatches ? [{path: 'AGENTS.md', mode: '100644', type: 'blob', sha: OLD_BLOB}] : [])
       return json({sha: TREE, truncated: state.treeTruncated, tree})
+    }
+    if (path === `${ROOT}/git/trees/${NEW_TREE}` && method === 'GET') {
+      return json({sha: NEW_TREE, truncated: false, tree: [{path: 'AGENTS.md', mode: '100644', type: 'blob', sha: OLD_BLOB}]})
     }
     if (path === `${ROOT}/git/blobs` && method === 'POST') return json({sha: NEW_TREE})
     if (path === `${ROOT}/git/blobs/${OLD_BLOB}` && method === 'GET') {
@@ -223,12 +237,28 @@ function harness(options = {}) {
     if (path.startsWith(`${ROOT}/git/ref/heads/tekal/`) && method === 'GET') {
       return state.branch ? json(state.branch) : new Response(null, {status: 404})
     }
-    if (path === `${ROOT}/pulls` && method === 'GET') return json(state.pulls)
+    if (path === `${ROOT}/pulls` && method === 'GET') {
+      const wantState = new URL(url).searchParams.get('state')
+      const rows = wantState && wantState !== 'all' ? state.pulls.filter(item => item.state === wantState) : state.pulls
+      return json(rows)
+    }
     if (path === `${ROOT}/pulls` && method === 'POST') {
       const created = {number: 3, state: 'open', title: body.title, body: body.body, html_url: 'https://example.test/pr/3',
         base: {ref: 'main', sha: state.main?.object?.sha || ROOT_COMMIT}, head: {ref: body.head, sha: HEAD, repo: {id: 5}}}
       state.pulls.push(created)
       return json(created)
+    }
+    const pullMergeMatch = path.match(new RegExp(`^${ROOT}/pulls/(\\d+)/merge$`))
+    if (pullMergeMatch && method === 'PUT') {
+      assert.equal(body.merge_method, 'squash')
+      assert.equal(body.sha, HEAD)
+      const pr = state.pulls.find(item => item.number === Number(pullMergeMatch[1]))
+      assert.ok(pr && pr.state === 'open')
+      pr.state = 'closed'
+      pr.merged = true
+      state.main = {object: {sha: MERGED_COMMIT}}
+      state.fileMatches = true
+      return json({sha: MERGED_COMMIT, merged: true})
     }
     throw Error('Unexpected mock request: ' + method + ' ' + path)
   }
@@ -281,44 +311,59 @@ test('复用接入 Issue、保留已有保护且文件一致时零写入', async
   assert.match(h.state.issueBody, /existing-main-protection-not-managed/)
 })
 
-test('空仓签名根提交、规则集回读与受管 PR 幂等', async t => {
+test('空仓签名根提交、规则集回读、自动 Squash 合并与幂等', async t => {
   const h = harness({empty: true, fileMatches: false,
     repo: {size: 0, allow_auto_merge: true}, state: {main: null}})
   t.mock.method(globalThis, 'fetch', h.fetchMock)
   const first = await reconcile(REPO, 'gov-test-value', 'auto-test-value', {repository: {id: 5, full_name: `${ORG}/${REPO}`}}, {governanceAppId: GOV_APP_ID})
   assert.equal(first.rootCommit, ROOT_COMMIT)
-  assert.equal(first.ruleset.status, 'created-and-verified')
-  assert.equal(first.pullRequest.state, 'created')
-  assert.equal(first.requiredChecksActivated, false)
-  assert.equal(first.autoMerge, false)
+  assert.equal(first.ruleset.status, 'baseline-and-checks-active')
+  assert.equal(first.pullRequest, null)
+  assert.equal(first.requiredChecksActivated, true)
+  assert.equal(first.autoMerge, true)
+  assert.equal(first.status, 'active')
+  assert.equal(h.state.issues[0].state, 'closed')
+  assert.equal(h.state.milestones[0].state, 'closed')
   const commits = h.calls.filter(call => call.path === `${ROOT}/git/commits` && call.method === 'POST')
   assert.equal(commits.length, 1)
   assert.equal(h.calls.filter(c=>c.path.endsWith('/contents/README.md')).length,1)
   assert.deepEqual(Object.keys(commits[0].body).sort(), ['message', 'parents', 'tree'])
-  const createdRuleset = h.calls.find(call => call.path === `${ROOT}/rulesets` && call.method === 'POST')
-  assert(!JSON.stringify(createdRuleset.body).includes('required_status_checks'))
+  const createdRulesets = h.calls.filter(call => call.path === `${ROOT}/rulesets` && call.method === 'POST')
+  assert.equal(createdRulesets.length, 2)
+  assert(!JSON.stringify(createdRulesets[0].body).includes('required_status_checks'))
+  assert(JSON.stringify(createdRulesets[1].body).includes('required_status_checks'))
   const createdPull = h.calls.find(call => call.path === `${ROOT}/pulls` && call.method === 'POST')
   assert.equal(createdPull.body.base, 'main')
   assert.equal(createdPull.body.draft, false)
   assert.match(createdPull.body.body, /^Refs #2$/m)
-  assert(!h.calls.some(call => call.path.endsWith('/merge')))
+  const merges = h.calls.filter(call => call.path === `${ROOT}/pulls/3/merge` && call.method === 'PUT')
+  assert.equal(merges.length, 1)
+  assert.equal(merges[0].body.merge_method, 'squash')
+  assert.equal(merges[0].body.sha, HEAD)
 
+  const writesAfterFirst = h.calls.filter(call => call.method !== 'GET').length
   const second = await reconcile(REPO, 'gov-test-value', 'auto-test-value', {}, {governanceAppId: GOV_APP_ID})
   assert.equal(second.issueCreated, false)
-  assert.equal(second.pullRequest.state, 'existing')
+  assert.equal(second.pullRequest, null)
+  assert.equal(second.autoMerge, false)
+  assert.equal(second.requiredChecksActivated, true)
+  assert.equal(second.status, 'active')
+  assert.equal(h.calls.filter(call => call.method !== 'GET').length, writesAfterFirst)
   const count = (path, method) => h.calls.filter(call => call.path === path && call.method === method).length
   assert.equal(count(`${ROOT}/issues`, 'POST'), 1)
-  assert.equal(count(`${ROOT}/rulesets`, 'POST'), 1)
+  assert.equal(count(`${ROOT}/rulesets`, 'POST'), 2)
   assert.equal(count(`${ROOT}/pulls`, 'POST'), 1)
+  assert.equal(count(`${ROOT}/pulls/3/merge`, 'PUT'), 1)
   assert.equal(count(`${ROOT}/git/commits`, 'POST'), 1)
   assert.equal(count(`${ROOT}/git/refs`, 'POST'), 1)
 })
 
 test('已有接入 PR 的 base 变化可恢复，不强推不重复开 PR 不丢失用户更改', async t => {
-  const h = harness({empty: true, fileMatches: false, repo: {size: 0}, state: {main: null}})
+  const h = harness({fileMatches: false})
   t.mock.method(globalThis, 'fetch', h.fetchMock)
   const first = await execute()
   assert.equal(first.pullRequest.state, 'created')
+  assert.equal(first.autoMerge, false)
   const original = structuredClone(h.state.pulls[0])
   h.state.main = {object: {sha: ADVANCED}}
   const second = await execute()
@@ -891,4 +936,37 @@ test('delete_branch_on_merge 与 private-vulnerability-reporting 自动开启及
   })
   active = pvrDenied.fetchMock
   await assert.rejects(execute(), {status: 403})
+})
+
+test('reconcileSettings 回读短暂延迟重试成功，失败时清单不误勾受管文件同步', async t => {
+  t.mock.method(globalThis, 'setTimeout', callback => { callback(); return 0 })
+  const lagged = harness({
+    issue: issue(), rulesets: [{...rulesetBody(), id: 7}],
+    pvr: false, pvrReadbackLag: 1
+  })
+  let active = lagged.fetchMock
+  t.mock.method(globalThis, 'fetch', (...args) => active(...args))
+  const ok = await execute()
+  assert.equal(ok.status, 'active')
+  assert.equal(lagged.calls.filter(c => c.path === ROOT + '/private-vulnerability-reporting' && c.method === 'PUT').length, 1)
+  assert.equal(lagged.calls.filter(c => c.path === ROOT + '/private-vulnerability-reporting' && c.method === 'GET').length, 3)
+
+  const checklistBody = `${ISSUE_MARKER}\n# 治理接入：demo\n\n` +
+    '<!-- tekal-governance:checklist -->\n' +
+    '- [ ] 核对仓库身份\n' +
+    '- [ ] 主分支 `main` 签名提交核验\n' +
+    '- [ ] 仓库配置与安全基线\n' +
+    '- [ ] 基线分支规则集 `Tekal main baseline`\n' +
+    '- [ ] 受管文件同步（6 个受管文件）\n' +
+    '- [ ] 必需检查规则集 `Tekal governance required checks`\n' +
+    '<!-- /tekal-governance:checklist -->\n'
+  const failed = harness({
+    issue: issue(checklistBody), rulesets: [{...rulesetBody(), id: 7}],
+    fileMatches: false, pvr: false, pvrReadbackFail: true
+  })
+  active = failed.fetchMock
+  await assert.rejects(execute(), /私密漏洞报告未生效/)
+  assert.match(failed.state.issueBody, /- \[ \] 仓库配置与安全基线/)
+  assert.match(failed.state.issueBody, /- \[ \] 受管文件同步（6 个受管文件）/)
+  assert.doesNotMatch(failed.state.issueBody, /- \[x\] 受管文件同步（6 个受管文件）/)
 })
