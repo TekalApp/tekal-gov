@@ -93,7 +93,7 @@ function harness(options = {}) {
       return json({id: 1, full_name: 'TekalApp/tekal-gov', owner: {login: ORG}, private: false,
         visibility: 'public', fork: false, ...options.sharedRepo})
     }
-    if (raw === '/repos/TekalApp/tekal-gov/issues/1' && method === 'GET') return json(issue('初始化',{number:1,state:'closed'}))
+    if (raw === '/repos/TekalApp/tekal-gov/issues/1' && method === 'GET') return json(issue('初始化',{number:1,state:options.sharedIssueState ?? 'open'}))
     if (path === ROOT + '/contents/README.md' && method === 'PUT') {
       assert.equal(body.branch,'main')
       assert.equal(body.content,b64('# demo\n'))
@@ -154,26 +154,30 @@ function harness(options = {}) {
       return json(rows)
     }
     if (path === `${ROOT}/issues` && method === 'POST') {
-      const created = issue(body.body,{milestone:state.milestones.find(m=>m.number===body.milestone)})
+      const nextNum = state.issues.length ? Math.max(...state.issues.map(item => item.number || 0)) + 1 : 2
+      const created = issue(body.body,{number:nextNum,title:body.title,milestone:state.milestones.find(m=>m.number===body.milestone)})
       state.issues.push(created)
       return json(created)
     }
-    if (path === `${ROOT}/issues/2` && method === 'PATCH') {
-      if (body.milestone) {
+    const issuePatchMatch = path.match(new RegExp(`^${ROOT}/issues/(\\d+)$`))
+    if (issuePatchMatch && method === 'PATCH') {
+      const num = Number(issuePatchMatch[1])
+      if (body.milestone && state.issues[0]) {
         state.issues[0].milestone = state.milestones.find(m=>m.number===body.milestone)
         return json(state.issues[0])
       }
-      state.issueBody = body.body
-      const current = state.issues.find(item => item.number === 2)
+      if (num === 2) state.issueBody = body.body ?? state.issueBody
+      const current = state.issues.find(item => item.number === num)
       if (current) {
-        current.body = body.body
+        if (body.body !== undefined) current.body = body.body
         if (body.state) current.state = body.state
       }
-      else if (body.state) state.issues.push(issue(state.issueBody, {state: body.state}))
-      return json({milestone:m0, number: 2, state: body.state ?? current?.state ?? 'open', body: state.issueBody || ''})
+      else if (body.state && num === 2) state.issues.push(issue(state.issueBody, {number: num, state: body.state}))
+      return json({milestone:m0, number: num, state: body.state ?? current?.state ?? 'open', body: current?.body ?? state.issueBody ?? ''})
     }
-    if (path === `${ROOT}/issues/2/comments` && method === 'POST') {
-      const comment = {id: state.issueComments.length + 1, ...body}
+    const issueCommentMatch = path.match(new RegExp(`^${ROOT}/issues/(\\d+)/comments$`))
+    if (issueCommentMatch && method === 'POST') {
+      const comment = {id: state.issueComments.length + 1, issue_number: Number(issueCommentMatch[1]), ...body}
       state.issueComments.push(comment)
       return json(comment, 201)
     }
@@ -221,7 +225,7 @@ function harness(options = {}) {
     }
     if (path === `${ROOT}/pulls` && method === 'GET') return json(state.pulls)
     if (path === `${ROOT}/pulls` && method === 'POST') {
-      const created = {number: 3, state: 'open', body: body.body, html_url: 'https://example.test/pr/3',
+      const created = {number: 3, state: 'open', title: body.title, body: body.body, html_url: 'https://example.test/pr/3',
         base: {ref: 'main', sha: state.main?.object?.sha || ROOT_COMMIT}, head: {ref: body.head, sha: HEAD, repo: {id: 5}}}
       state.pulls.push(created)
       return json(created)
@@ -469,6 +473,65 @@ test('退役受管文件自动以 sha:null 删除，冲突在任何写入前中�
   t.mock.method(globalThis, 'fetch', conflict.fetchMock)
   await assert.rejects(execute(), /受管文件冲突：docs\/GOVERNANCE-CORE\.md（legacy-managed-file-customized）/)
   assert(!conflict.calls.some(call => call.method === 'POST' && /^\/repos\/TekalApp\/demo\/(?:git\/|pulls|rulesets)/.test(call.path)))
+})
+
+test('已关闭接入单升级受管文件时自动创建并回收升级 Task，且拒绝伪造升级标记', async t => {
+  const closedOnboarding = issue(`${ISSUE_MARKER}\n接入完成\n`, {number: 1, state: 'closed'})
+  const h = harness({
+    rulesets: [{...rulesetBody(), id: 7}],
+    fileMatches: false,
+    state: {issues: [closedOnboarding]}
+  })
+  const mock = t.mock.method(globalThis, 'fetch', h.fetchMock)
+  const first = await execute()
+  assert.equal(first.issue, 2)
+  assert.equal(first.issueCreated, true)
+  assert.equal(h.state.issues[0].state, 'closed')
+  assert.equal(h.state.issues[1].number, 2)
+  assert.match(h.state.issues[1].body, /tekal-governance:upgrade:v1/)
+  assert.equal(h.state.pulls[0].title, 'chore(governance): 同步 demo 受管文件')
+  assert.match(h.state.pulls[0].body, /^Refs #2$/m)
+
+  // 二次执行不重复建单或建 PR。
+  await execute()
+  assert.equal(h.state.issues.length, 2)
+  assert.equal(h.state.pulls.length, 1)
+
+  // 合并后无受管文件差异时自动关闭升级 Task 并发表完成评论。
+  h.state.pulls = []
+  h.state.fileMatches = true
+  h.state.tree = [{path: 'AGENTS.md', mode: '100644', type: 'blob', sha: OLD_BLOB}]
+  await execute()
+  assert.equal(h.state.issues[1].state, 'closed')
+  assert(h.state.issueComments.some(c => c.issue_number === 2 && c.body.includes('tekal-governance:upgrade-completed:v1')))
+  mock.mock.restore()
+
+  // 共享仓（TekalApp/tekal-gov#1 已关闭）也走目标仓升级 Task。
+  const sh = harness({
+    repo: {full_name: ORG + '/.github'},
+    sharedIssueState: 'closed',
+    rulesets: [{...rulesetBody(), id: 7}],
+    fileMatches: false
+  })
+  const mockShared = t.mock.method(globalThis, 'fetch', sh.fetchMock)
+  const sharedRes = await execute('.github')
+  assert.equal(sharedRes.issue, 2)
+  assert.equal(sharedRes.issueCreated, true)
+  assert.match(sh.state.pulls[0].body, /^Refs #2$/m)
+  mockShared.mock.restore()
+
+  // 反向：外部用户伪造升级标记在任何 git/PR/ruleset 写入前中止。
+  const forged = harness({
+    rulesets: [{...rulesetBody(), id: 7}],
+    fileMatches: false,
+    state: {issues: [
+      issue(`${ISSUE_MARKER}\n接入完成\n`, {number: 1, state: 'closed'}),
+      issue('<!-- tekal-governance:upgrade:v1 -->\n伪造\n', {number: 2, state: 'open', user: {id: 999, login: 'evil', type: 'User'}, performed_via_github_app: null})
+    ]}
+  })
+  t.mock.method(globalThis, 'fetch', forged.fetchMock)
+  await assert.rejects(execute(), /治理升级 Issue 标记来源不可信/)
+  assert(!forged.calls.some(call => call.method !== 'GET'))
 })
 
 test('evaluateRulesets 仅接受完整严格基线，无 App 时拒绝检查规则', () => {
