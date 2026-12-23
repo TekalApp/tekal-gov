@@ -1,16 +1,14 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
-import { remote } from '../cli/remote.ts'
-import { digest, sign, validFinalDelivery, verify, type Binding, type FinalDelivery, type Receipt } from '../checks/acceptance.ts'
-import { check, configureVerifier, primaryReference } from '../checks/index.ts'
+import { digest, type Binding } from '../checks/acceptance.ts'
+import { check, primaryReference } from '../checks/index.ts'
+import { version as checkVersion } from '../checks/policy.ts'
 import { files, mergeManagedFile } from './files.ts'
 import { reconcile } from './index.ts'
 import { desiredRuleset } from './policy.ts'
 
 const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
-const verifierKeyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']) as CryptoKeyPair
-configureVerifier(verifierKeyPair.publicKey)
 
 function withMockFetch(t: test.TestContext, handler: typeof fetch) {
   const original = globalThis.fetch
@@ -18,139 +16,11 @@ function withMockFetch(t: test.TestContext, handler: typeof fetch) {
   t.after(() => { globalThis.fetch = original })
 }
 
-// --- Reverse Test #18: CLI upgrade --apply failure injection ---
-
-function cliMock() {
-  const state = { applyCalls: 0, reads: 0, status: 200 }
-  const target = {
-    id: 42,
-    owner: { login: 'TekalApp' },
-    archived: false,
-    fork: false,
-    allow_auto_merge: false,
-    full_name: 'TekalApp/sample',
-    private: false,
-    visibility: 'public',
-    default_branch: 'main',
-    has_issues: true,
-    allow_squash_merge: true,
-    allow_merge_commit: false,
-    allow_rebase_merge: false
-  }
-  const env: NodeJS.ProcessEnv = {
-    TEKAL_GOVERNANCE_APP_ID: '12',
-    TEKAL_GOVERNANCE_BOT_ID: '101',
-    TEKAL_GOVERNANCE_TOKEN: 'ghs_gov_cli_test',
-    TEKAL_AUTOMATION_TOKEN: 'ghs_auto_cli_test'
-  }
-  const request: typeof fetch = async (url, init) => {
-    state.reads++
-    assert.equal(init?.method, 'GET')
-    assert.equal(init?.redirect, 'error')
-    if (state.status !== 200) return Response.json({ message: 'fault' }, { status: state.status })
-    const u = new URL(String(url))
-    assert.equal(u.origin, 'https://api.github.com')
-    if (u.pathname === '/installation/repositories') {
-      return Response.json({ total_count: 1, repositories: [target] })
-    }
-    if (u.pathname === '/repos/TekalApp/sample') return Response.json(target)
-    if (u.pathname === '/repos/TekalApp/sample/hash-algorithm') {
-      return Response.json({ hash_algorithm: 'sha256' })
-    }
-    throw Error(`unexpected CLI request ${u.pathname}`)
-  }
-  const apply = async () => {
-    state.applyCalls++
-    return { status: 'needs-review', issue: 7 }
-  }
-  return { state, env, request, apply }
-}
-
-test('#18 CLI upgrade --apply rejects preflight HTTP 500/503 with zero apply writes', async () => {
-  for (const status of [500, 503]) {
-    const io = cliMock()
-    io.state.status = status
-    await assert.rejects(
-      remote(['upgrade', '--repo', 'sample', '--apply'], io),
-      /^Error: 读取远端失败或结果不完整$/
-    )
-    assert.equal(io.state.applyCalls, 0)
-  }
-})
-
-test('#18 CLI upgrade --apply sanitizes sensitive errors, handles missing core, and rejects skipped/failed reports', async () => {
-  const secretIo = cliMock()
-  await assert.rejects(
-    remote(['upgrade', '--repo', 'sample', '--apply'], {
-      ...secretIo,
-      apply: async () => { throw Error('ghs_secret_leak') }
-    }),
-    error => {
-      assert.ok(error instanceof Error)
-      assert.equal(error.message, '治理执行失败，重新审计后再试')
-      assert.ok(!error.message.includes('ghs_secret_leak'))
-      assert.ok(!error.message.includes('ghs_'))
-      return true
-    }
-  )
-
-  const missingIo = cliMock()
-  await assert.rejects(
-    remote(['upgrade', '--repo', 'sample', '--apply'], {
-      ...missingIo,
-      apply: async () => {
-        const err = Error('cannot find core') as Error & { code?: string }
-        err.code = 'ERR_MODULE_NOT_FOUND'
-        throw err
-      }
-    }),
-    /^Error: 治理核心模块缺失$/
-  )
-
-  for (const badReport of [{ skipped: true }, { status: 'failed' }]) {
-    const reportIo = cliMock()
-    await assert.rejects(
-      remote(['upgrade', '--repo', 'sample', '--apply'], {
-        ...reportIo,
-        apply: async () => badReport
-      }),
-      /^Error: 治理核心跳过或执行失败$/
-    )
-  }
-
-  const okIo = cliMock()
-  const result = await remote(['upgrade', '--repo', 'sample', '--apply'], okIo)
-  assert.deepEqual(result, {
-    command: 'upgrade',
-    repo: 'sample',
-    id: 42,
-    apply: true,
-    status: 'needs-review',
-    issue: 7
-  })
-  assert.equal(okIo.state.applyCalls, 1)
-})
-
 // --- Helpers for offline checks() ---
-
-function makeFinalDelivery(): FinalDelivery {
-  return {
-    result: 'pass',
-    releasePending: false,
-    deploymentPending: false,
-    crossRepositoryPending: false,
-    evidence: {
-      algorithm: 'SHA-256',
-      digest: 'd'.repeat(64),
-      description: 'offline final delivery evidence'
-    }
-  }
-}
 
 function makeCheckHarness(options: {
   prBody: string
   issueType?: string
-  withFinalDelivery?: boolean
   now?: number
 }) {
   const now = options.now ?? 1800000000
@@ -233,7 +103,8 @@ function makeCheckHarness(options: {
     throw Error(`unexpected mock fetch ${method} ${path}`)
   }
 
-  async function seedAdminComments() {
+  async function seedAdminApproval(commandOverride?: 'approve' | 'approve-close') {
+    const closesIssue = /^\s*Closes\s+/im.test(options.prBody)
     const issueDigest = await digest([
       issue.id, issue.title, issue.body, issue.type.name, issue.milestone.id,
       [], pr.title, pr.body, pr.user.id
@@ -245,112 +116,149 @@ function makeCheckHarness(options: {
       pr: 4,
       base: baseSha,
       head: headSha,
-      version: 'tekal-v3',
+      version: checkVersion,
       issueDigest,
-      risk: 'low'
+      risk: 'low',
+      closesIssue
     }
-    const finalDelivery = options.withFinalDelivery ? makeFinalDelivery() : undefined
-    const receipt: Receipt = {
-      ...binding,
-      result: 'pass',
-      managedConfigVerified: true,
-      evidence: 'https://example.test/evidence',
-      issuedAt: now - 20,
-      expiresAt: now + 600,
-      ...(finalDelivery ? {
-        finalDelivery,
-        evidenceDigest: finalDelivery.evidence.digest,
-        evidenceDescription: finalDelivery.evidence.description
-      } : {})
-    }
-    const envelope = await sign(receipt, verifierKeyPair.privateKey)
+    const verb = commandOverride ?? (closesIssue ? 'approve-close' : 'approve')
     const approveAt = new Date((now - 30) * 1000).toISOString()
-    const receiptAt = new Date((now - 20) * 1000).toISOString()
-    comments.push(
-      { id: 1, body: '/tekal approve ' + await digest(binding), user: { id: 55, login: 'owner', type: 'User' }, created_at: approveAt, updated_at: approveAt },
-      { id: 2, body: '/tekal receipt ' + JSON.stringify(envelope), user: { id: 55, login: 'owner', type: 'User' }, created_at: receiptAt, updated_at: receiptAt }
-    )
-    return { binding, envelope }
+    comments.push({
+      id: comments.length + 1,
+      body: `/tekal ${verb} ` + await digest(binding),
+      user: { id: 55, login: 'owner', type: 'User' },
+      created_at: approveAt,
+      updated_at: approveAt
+    })
+    return { binding }
   }
 
-  return { handler, seedAdminComments, revocations, getLatestRun: () => latestRun }
+  return { handler, seedAdminApproval, revocations, getLatestRun: () => latestRun }
 }
 
-// --- Reverse Test #19: cross-version upgrade/downgrade compatibility matrix ---
+// --- Reverse Test #18: reconcile settings & checks ruleset failure injection ---
 
-test('#19 acceptance verify rejects old, downgraded, and unknown future governance versions', async () => {
-  const now = 1800000000
-  const baseBinding: Omit<Binding, 'version'> = {
-    repositoryId: 5,
-    issueRepositoryId: 5,
-    issue: 1,
-    pr: 4,
-    base: 'b'.repeat(64),
-    head: 'a'.repeat(64),
-    issueDigest: 'c'.repeat(64),
-    risk: 'low'
-  }
-  const receiptFor = async (version: string, withFinalDelivery = false) => {
-    const finalDelivery = withFinalDelivery ? makeFinalDelivery() : undefined
-    const receipt: Receipt = {
-      ...baseBinding,
-      version,
-      result: 'pass',
-      managedConfigVerified: true,
-      evidence: 'https://example.test/evidence',
-      issuedAt: now - 10,
-      expiresAt: now + 600,
-      ...(finalDelivery ? {
-        finalDelivery,
-        evidenceDigest: finalDelivery.evidence.digest,
-        evidenceDescription: finalDelivery.evidence.description
-      } : {})
+test('#18 reconcile aborts safely when private-vulnerability-reporting or checks ruleset write fails', async t => {
+  const repository = {
+    id: 5, name: 'demo', full_name: 'TekalApp/demo', owner: { login: 'TekalApp', id: 3 },
+    private: false, visibility: 'public', fork: false, archived: false, disabled: false,
+    size: 1, default_branch: 'main', allow_squash_merge: true, allow_merge_commit: false,
+    allow_rebase_merge: false, allow_auto_merge: false, delete_branch_on_merge: true,
+    security_and_analysis: {
+      secret_scanning: { status: 'enabled' },
+      secret_scanning_push_protection: { status: 'enabled' }
     }
-    return sign(receipt, verifierKeyPair.privateKey)
   }
-
-  const expectedV3: Binding = { ...baseBinding, version: 'tekal-v3' }
-  for (const oldOrFuture of ['tekal-v1', 'tekal-v2', 'tekal-v4']) {
-    const env = await receiptFor(oldOrFuture)
-    assert.equal(await verify(env, verifierKeyPair.publicKey, expectedV3, now), false,
-      `receipt ${oldOrFuture} must be rejected against tekal-v3`)
+  const managedFiles = files('demo')
+  const blobs = new Map<string, string>()
+  const entries = Object.entries({ 'README.md': '# demo\n', ...managedFiles }).map(([path, content]) => {
+    const encoded = Buffer.from(content, 'utf8').toString('base64')
+    const sha = sha256(Buffer.from(encoded, 'base64'))
+    blobs.set(sha, encoded)
+    return { path, mode: '100644', type: 'blob', sha }
+  })
+  const treeSha = sha256(JSON.stringify(entries))
+  const mainSha = sha256(JSON.stringify(['main', treeSha]))
+  const baseline = { ...desiredRuleset(), id: 1, source: 'TekalApp/demo', source_type: 'Repository' }
+  const issue = {
+    id: 1, number: 1, state: 'open', title: '治理接入：demo',
+    body: '<!-- tekal-governance:onboarding:v1 -->\n验收任务', type: { name: 'Task' },
+    user: { id: 101, login: 'tekal-governance[bot]', type: 'Bot' },
+    performed_via_github_app: { id: 1, slug: 'tekal-governance' },
+    milestone: { number: 1, title: 'M0 组织治理搭建与新仓自动接入' }
   }
-  for (const invalidExpected of ['tekal-v1', 'tekal-v2', 'tekal-v4']) {
-    const env = await receiptFor(invalidExpected)
-    assert.equal(await verify(env, verifierKeyPair.publicKey, { ...baseBinding, version: invalidExpected }, now), false,
-      `expected version ${invalidExpected} must be rejected`)
-  }
+  let pvrFail = true
+  let rulesetPostFail = false
+  const rulesets: any[] = [baseline]
+  withMockFetch(t, async (input, init) => {
+    const path = new URL(typeof input === 'string' ? input : input.toString()).pathname
+    const method = init?.method ?? 'GET'
+    const root = '/repos/TekalApp/demo'
+    if (path === root) return Response.json(repository)
+    if (path === `${root}/hash-algorithm`) return Response.json({ hash_algorithm: 'sha256' })
+    if (path === `${root}/git/ref/heads/main`) return Response.json({ ref: 'refs/heads/main', object: { sha: mainSha } })
+    if (path === `${root}/git/commits/${mainSha}`) return Response.json({ sha: mainSha, tree: { sha: treeSha }, parents: [], message: 'chore: seed', verification: { verified: true } })
+    if (path === `${root}/git/trees/${treeSha}`) return Response.json({ sha: treeSha, tree: entries, truncated: false })
+    if (path.startsWith(`${root}/git/blobs/`)) {
+      const sha = path.split('/').pop()!
+      return Response.json({ sha, content: blobs.get(sha), encoding: 'base64' })
+    }
+    if (path === `${root}/private-vulnerability-reporting`) {
+      if (method === 'PUT') return Response.json({ message: 'fault' }, { status: pvrFail ? 500 : 204 })
+      return Response.json({ enabled: !pvrFail })
+    }
+    if (path === `${root}/actions/permissions/workflow`) return Response.json({ default_workflow_permissions: 'read', can_approve_pull_request_reviews: false })
+    if (path === `${root}/vulnerability-alerts`) return new Response(null, { status: 204 })
+    if (path === `${root}/automated-security-fixes`) return Response.json({ enabled: true, paused: false })
+    if (path === `${root}/issues` && method === 'GET') return Response.json([issue])
+    if (path === `${root}/issues/1` && method === 'PATCH') {
+      Object.assign(issue, JSON.parse(String(init?.body)))
+      return Response.json(issue)
+    }
+    if (path === `${root}/rulesets` && method === 'GET') return Response.json(rulesets)
+    if (path === `${root}/rulesets/1` && method === 'GET') return Response.json(baseline)
+    if (path === `${root}/rulesets` && method === 'POST') {
+      if (rulesetPostFail) return Response.json({ message: 'fault' }, { status: 500 })
+      const created = { ...JSON.parse(String(init?.body)), id: 2, source: 'TekalApp/demo', source_type: 'Repository' }
+      rulesets.push(created)
+      return Response.json(created, { status: 201 })
+    }
+    if (path === `${root}/pulls`) return Response.json([])
+    throw Error(`unexpected mock ${method} ${path}`)
+  })
 
-  const v3NoFinal = await receiptFor('tekal-v3', false)
-  assert.equal(await verify(v3NoFinal, verifierKeyPair.publicKey, expectedV3, now), true)
-  assert.equal(validFinalDelivery(undefined), false)
+  await assert.rejects(
+    reconcile('demo', 'ghs_gov_pvr', 'ghs_auto_pvr', {}, { governanceAppId: 1, governanceBotId: 101 }),
+    (err: any) => err.status === 500
+  )
+  assert.equal(rulesets.length, 1)
+  assert.equal(issue.state, 'open')
 
-  const v3WithFinal = await receiptFor('tekal-v3', true)
-  assert.equal(await verify(v3WithFinal, verifierKeyPair.publicKey, expectedV3, now), true)
+  pvrFail = false
+  rulesetPostFail = true
+  await assert.rejects(
+    reconcile('demo', 'ghs_gov_rs', 'ghs_auto_rs', {}, { governanceAppId: 1, governanceBotId: 101 }),
+    (err: any) => err.status === 500
+  )
+  assert.deepEqual(rulesets, [baseline])
+  assert.equal(issue.state, 'open')
 })
 
-test('#19 tekal-v3 check allows Refs without finalDelivery, rejects Closes without it, and allows Closes with valid finalDelivery', async t => {
+// --- Reverse Test #19: cross-version & Refs vs Closes approval matrix ---
+
+test('#19 tekal-v4 binding digest rejects old, downgraded, and unknown future governance versions', async () => {
+  const baseBinding: Omit<Binding, 'version'> = {
+    repositoryId: 5, issueRepositoryId: 5, issue: 1, pr: 4,
+    base: 'b'.repeat(64), head: 'a'.repeat(64), issueDigest: 'c'.repeat(64), risk: 'low', closesIssue: false
+  }
+  assert.equal(checkVersion, 'tekal-v4')
+  const currentDigest = await digest({ ...baseBinding, version: 'tekal-v4' })
+  for (const oldOrFuture of ['tekal-v1', 'tekal-v2', 'tekal-v3', 'tekal-v5']) {
+    assert.notEqual(await digest({ ...baseBinding, version: oldOrFuture }), currentDigest)
+  }
+  assert.notEqual(await digest({ ...baseBinding, version: 'tekal-v4', closesIssue: true }), currentDigest)
+})
+
+test('#19 tekal-v4 check allows Refs with approve, rejects Closes with approve, and allows Closes with approve-close', async t => {
   const now = 1800000000
   t.mock.method(Date, 'now', () => now * 1000)
 
-  const refsHarness = makeCheckHarness({ prBody: 'Refs #1\n', withFinalDelivery: false, now })
+  const refsHarness = makeCheckHarness({ prBody: 'Refs #1\n', now })
   withMockFetch(t, refsHarness.handler)
-  await refsHarness.seedAdminComments()
-  const refsResult = await check('demo', 'gov-token', '', 4, {}, refsHarness.revocations)
-  assert.equal(refsResult.passed, true)
+  await refsHarness.seedAdminApproval('approve')
+  assert.equal((await check('demo', 'gov-token', '', 4, {}, refsHarness.revocations)).passed, true)
 
-  const closesNoFinal = makeCheckHarness({ prBody: 'Closes #1\n', withFinalDelivery: false, now })
-  globalThis.fetch = closesNoFinal.handler
-  await closesNoFinal.seedAdminComments()
-  const closesNoFinalResult = await check('demo', 'gov-token', '', 4, {}, closesNoFinal.revocations)
-  assert.equal(closesNoFinalResult.passed, false)
-  assert.match(closesNoFinalResult.reason, /Closes 需可信签发者绑定最终交付/)
+  const closesWrongVerb = makeCheckHarness({ prBody: 'Closes #1\n', now })
+  globalThis.fetch = closesWrongVerb.handler
+  await closesWrongVerb.seedAdminApproval('approve')
+  const closesWrongResult = await check('demo', 'gov-token', '', 4, {}, closesWrongVerb.revocations)
+  assert.equal(closesWrongResult.passed, false)
+  assert.match(closesWrongResult.reason, /Closes 需所有者确认最终交付.*\/tekal approve-close /)
 
-  const closesWithFinal = makeCheckHarness({ prBody: 'Closes #1\n', withFinalDelivery: true, now })
-  globalThis.fetch = closesWithFinal.handler
-  await closesWithFinal.seedAdminComments()
-  const closesWithFinalResult = await check('demo', 'gov-token', '', 4, {}, closesWithFinal.revocations)
-  assert.equal(closesWithFinalResult.passed, true)
+  const closesOk = makeCheckHarness({ prBody: 'Closes #1\n', now })
+  globalThis.fetch = closesOk.handler
+  await closesOk.seedAdminApproval('approve-close')
+  assert.equal((await check('demo', 'gov-token', '', 4, {}, closesOk.revocations)).passed, true)
 })
 
 test('#19 mergeManagedFile preserves extensions on tekal-v1, rejects unknown versions, and migrates cross-repo template names', () => {
@@ -404,6 +312,7 @@ test('#23 files(repo) excludes issue and PR templates, and reconcile preserves c
     allow_merge_commit: false,
     allow_rebase_merge: false,
     allow_auto_merge: false,
+    delete_branch_on_merge: true,
     security_and_analysis: {
       secret_scanning: { status: 'enabled' },
       secret_scanning_push_protection: { status: 'enabled' }
@@ -458,6 +367,8 @@ test('#23 files(repo) excludes issue and PR templates, and reconcile preserves c
     const root = '/repos/TekalApp/demo'
     if (path === root && method === 'GET') return Response.json(repository)
     if (path === `${root}/hash-algorithm`) return Response.json({ hash_algorithm: 'sha256' })
+    if (path === `${root}/private-vulnerability-reporting`) return Response.json({ enabled: true })
+    if (path === `${root}/actions/permissions/workflow`) return Response.json({ default_workflow_permissions: 'read', can_approve_pull_request_reviews: false })
     if (path === `${root}/vulnerability-alerts`) return new Response(null, { status: 204 })
     if (path === `${root}/automated-security-fixes`) return Response.json({ enabled: true, paused: false })
     if (path === `${root}/issues` && method === 'GET') return Response.json([issue])
@@ -547,26 +458,26 @@ test('#23 consumer template overrides cannot relax primary reference or issue ty
 
   const okHarness = makeCheckHarness({ prBody: compliantBody, issueType: 'Task', now })
   withMockFetch(t, okHarness.handler)
-  await okHarness.seedAdminComments()
+  await okHarness.seedAdminApproval()
   assert.equal((await check('demo', 'gov-token', '', 4, {}, okHarness.revocations)).passed, true)
 
   const missingRefHarness = makeCheckHarness({ prBody: '## 消费仓自定义模板\n\n无主引用。\n', issueType: 'Task', now })
   globalThis.fetch = missingRefHarness.handler
-  await missingRefHarness.seedAdminComments()
+  await missingRefHarness.seedAdminApproval()
   const missingResult = await check('demo', 'gov-token', '', 4, {}, missingRefHarness.revocations)
   assert.equal(missingResult.passed, false)
   assert.match(missingResult.reason, /仅允许一条独立的 Refs 或 Closes 主 Issue 引用/)
 
   const extraFixHarness = makeCheckHarness({ prBody: '## 消费仓自定义模板\n\nRefs #1\nFixes #2\n', issueType: 'Task', now })
   globalThis.fetch = extraFixHarness.handler
-  await extraFixHarness.seedAdminComments()
+  await extraFixHarness.seedAdminApproval()
   const extraFixResult = await check('demo', 'gov-token', '', 4, {}, extraFixHarness.revocations)
   assert.equal(extraFixResult.passed, false)
   assert.match(extraFixResult.reason, /正文仅允许主 Issue 行包含关闭指令/)
 
   const badTypeHarness = makeCheckHarness({ prBody: compliantBody, issueType: 'Discussion', now })
   globalThis.fetch = badTypeHarness.handler
-  await badTypeHarness.seedAdminComments()
+  await badTypeHarness.seedAdminApproval()
   const badTypeResult = await check('demo', 'gov-token', '', 4, {}, badTypeHarness.revocations)
   assert.equal(badTypeResult.passed, false)
   assert.match(badTypeResult.reason, /无效 Issue 或类型/)

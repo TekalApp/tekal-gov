@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync} from 'node:fs'
 import {join,dirname} from 'node:path'
 import {Worker} from 'node:worker_threads'
-import {files} from './files.ts'
+import {files,SPEC_RELEASE} from './files.ts'
 
 const names = ['.gitignore','.claude/settings.json','AGENTS.md','CLAUDE.md','GEMINI.md','docs/GOVERNANCE-CORE.md']
 
@@ -17,7 +17,10 @@ test('生成完整通用文件且不依赖仓库内容',()=>{
     assert.match(result['GEMINI.md'],/GOVERNANCE-CORE\.md/)
     assert.match(result['docs/GOVERNANCE-CORE.md'],/离线核心规则/)
     assert.match(result['docs/GOVERNANCE-CORE.md'],/禁止 Claude/)
-    assert.deepEqual(JSON.parse(result['.claude/settings.json']),{attribution:{commit:'',pr:''}})
+    assert.match(SPEC_RELEASE.commit,/^[0-9a-f]{64}$/)
+    assert.ok(result['docs/GOVERNANCE-CORE.md'].includes(`固定版本为 ${SPEC_RELEASE.tag}`))
+    assert.ok(result['docs/GOVERNANCE-CORE.md'].includes(SPEC_RELEASE.commit))
+    assert.deepEqual(JSON.parse(result['.claude/settings.json']),{attribution:{commit:'',pr:'',sessionUrl:false}})
     assert.equal(result['.gitignore'],'/staging/*\n!/staging/README.md\n')
   }
   assert.deepEqual(files('tekal-app'),files('tekal-app'))
@@ -55,6 +58,6 @@ test('Worker 可原生导入并调用',async()=>{
       worker.once('message',resolve)
       worker.once('error',reject)
     })
-    assert.deepEqual(JSON.parse(settings),{attribution:{commit:'',pr:''}})
+    assert.deepEqual(JSON.parse(settings),{attribution:{commit:'',pr:'',sessionUrl:false}})
   } finally { await worker.terminate() }
 })

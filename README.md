@@ -1,6 +1,6 @@
 # TekalApp 工程治理
 
-TekalApp 组织治理规范、自动化工具与接入服务，统一使用 TypeScript、Node.js、npm Workspaces 和 GitHub Actions。
+TekalApp 组织治理规范、自动化服务与接入能力，统一使用 TypeScript、Node.js、npm Workspaces、Cloudflare Workers 和 GitHub Actions。新仓同步与日常 PR 审批均在 GitHub 端与 Cloudflare 端完成，无需本地安装额外的 `tekal` CLI。
 
 ## 环境要求
 
@@ -20,8 +20,8 @@ npm test
 
 ## 目录与类型
 
-- `packages/`：共享规则、CLI、GitHub API 与生成器等 npm 工作区。
-- `services/`：Webhook 接收与事件处理等 Cloudflare Workers 工作区。
+- `packages/`：共享规则核心与可信 PR 检查工作区。
+- `services/`：Webhook 接收、事件队列与定时巡检 Cloudflare Workers 工作区。
 - `docs/`：治理、工程、自动化、安全与运维文档。
 
 根 `tsconfig.json` 启用严格检查和 `@cloudflare/workers-types`，提供 Worker 全局类型。共享规则核心不得依赖 Node.js 专属模块。纯 Worker 工作区应通过自己的 `tsconfig.json` 将 `types` 限定为 `@cloudflare/workers-types`，避免与 Node.js 全局类型混用。

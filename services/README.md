@@ -21,7 +21,6 @@
    openssl pkcs8 -topk8 -nocrypt -in "$AUTO_PEM" | wrangler secret put AUTO_KEY
    wrangler secret put WEBHOOK_SECRET
    wrangler secret put QUEUE_SECRET
-   wrangler secret put VERIFIER_PUBLIC_KEY < "$VERIFIER_PUBLIC_PEM"
    wrangler deploy
    ```
 
@@ -46,6 +45,7 @@ CREATE TABLE IF NOT EXISTS repository_leases (
 ## 运维
 
 - 消费串行，失败间隔 240 秒，重试五次后转 tekal-failed。监控积压、死信、Cron 失败和 GitHub 投递记录。修复后将死信原消息重新送回 tekal-events，确认入队后再确认死信。投递运行锁 15 分钟过期，仓库治理租约 10 分钟过期，已完成及失败记录保留约 30 天。丢失 D1 后暂停合并，恢复撤销表及备份后的投递，无法恢复完整历史时先轮换验收密钥并重新验收。
+- 处理失败会输出脱敏结构化日志 `tekal.jobFailed`，字段固定为 `event`、`repository`（稳定仓库 ID）、`job`（任务 ID）、`stage`（失败阶段）和 `error`；存在 HTTP 状态时额外带 `status`。`Blocked` 与 `ReconcileError` 的文案是代码常量，可以记录；其他错误只记录 `error.name`，不记录 message、堆栈、URL、请求体或评论正文。排障时先按 `job` 定位投递，再用 `stage` 判断 token、repository、lease、reconcile、check、scan、revoke 或 complete 阶段，最后按 `error`/`status` 选择恢复动作。该日志不改变 D1 表结构。
 - 接收器最多读取 1 MiB 原文并先验 HMAC，之后才解析。队列只存签名任务标识、仓库 ID 和最小公开投影；PR/依赖/巡检任务只存 `{}`。新仓投影仅含路由与核心回读校验所需的公开仓库字段及组织 ID/login，评论、正文、发送者和额外字段不入队。投影签名后仍超过 127 KiB 返回 413，入队异常返回 503。巡检只恢复当前状态，无法重建历史事件。必要时从 GitHub 重投。组织扩大时关注单次 Cron 子请求额度。
 - 本地使用 Node 24 执行 `node --experimental-transform-types test.mjs`。测试替换 GitHub 和共享核心，使用内存 SQLite，无网络；覆盖同窗关键投递、租约争抢/过期/安全释放、请求投影、跨仓只读令牌负例及既有重试行为。`services/package.json` 仅声明 ESM 模块类型，不增加依赖。
 
@@ -64,30 +64,30 @@ node --test tests/integration/onboarding.test.mjs
 
 ## 信任边界与升级
 
-- 部署前将 VERIFIER_PUBLIC_PEM 指向独立验收者通过受控渠道提供并核对指纹的 Ed25519 SPKI 公钥文件（BEGIN PUBLIC KEY）。验收私钥留在独立签发端。每个 Worker 实例在首次消费前固定一次公钥，缺失、格式错误或实例内更换均拒绝处理。轮换时重新部署并停用旧版本。
-- QUEUE_SECRET 交互输入独立的高熵随机值（至少 32 随机字节），与 Webhook 密钥分离。消息签名覆盖任务 ID、仓库 ID 和原文；本次升级改为最小投影后，旧消息原文与新投影不同，必须排空旧队列和死信后再升级。旧密钥消息无法消费。不要给其他服务队列写权限、D1 写权限或读取 Worker Secrets 的权限。
+- 部署不再需要验收公钥 Secret（`VERIFIER_PUBLIC_KEY` 已随 `tekal-v4` 纯云端审批移除）；仅需 4 项 Secrets：`GOV_KEY`、`AUTO_KEY`、`WEBHOOK_SECRET`、`QUEUE_SECRET`。
+- QUEUE_SECRET 交互输入独立的高熵随机值（至少 32 随机字节），与 Webhook 密钥分离。消息签名覆盖任务 ID、仓库 ID 和原文；升级改为最小投影时须先排空旧队列和死信。旧密钥消息无法消费。不要给其他服务队列写权限、D1 写权限或读取 Worker Secrets 的权限。
 - BOT_IDS 填两个机器人数字用户 ID，顺序为 `<GOV_BOT_ID>,<AUTO_BOT_ID>`，以英文逗号分隔且无空格。组织成员身份检查需要 Governance 的组织 Members 读权限。只向 /github 发送 Governance App 的原生 JSON 投递。新仓事件应含 organization、installation、repository（含 owner、private、visibility 和稳定 ID）。不完整事件由巡检补偿。
-- Webhook 只触发重查。组织所有者用未编辑的独立 PR 评论提交 /tekal approve <绑定摘要> 和 /tekal receipt <独立签发的单行 JSON 信封>。撤销用 /tekal revoke。不得在评论中放私钥、令牌或敏感证据。
+- Webhook 只触发重查或同步。组织所有者用未编辑的独立 PR 评论提交 `/tekal approve <绑定摘要>`（`Refs`）或 `/tekal approve-close <绑定摘要>`（`Closes`）；撤销用 `/tekal revoke`。在任意非 PR Issue 评论 `/tekal sync`（核实活跃组织管理员后）可手动触发一次 `reconcile` 同步。合入 `main` 的 PR 关闭事件（`pull_request.closed` 且 `merged: true`）也会立即入队 `:sync:` 触发自动激活或巡检。不得在评论中放私钥、令牌或敏感证据。
 
 ## 发布前本地验证
 
-在 services 目录执行以下命令。第一条强制加载真实 Worker、core 和 checks，缺少任一模块时禁止发布。第二条加载真实 core，验证新仓创建 Task、根提交 API 故障和重试。第三条在独立进程验证原始新仓事件、入队失败、消息防篡改、重试、仓库改名及转私有、Cron 和真实验签。test.mjs 仅替换 core 入口和外部服务，verifier.test.mjs 直接运行真实 checks 并模拟 GitHub。
+在 services 目录执行以下命令。第一条强制加载真实 Worker、core 和 checks，缺少任一模块时禁止发布。第二条加载真实 core，验证新仓创建 Task、根提交 API 故障和重试。第三条在独立进程验证原始新仓事件、入队失败、消息防篡改、重试、仓库改名及转私有、Cron、PR 合并同步、`/tekal sync` 鉴权与撤销重检。test.mjs 仅替换 core 入口和外部服务。
 
 ```sh
-node --experimental-transform-types --input-type=module -e 'import worker from "./index.ts"; if(!worker.fetch || !worker.queue || !worker.scheduled) throw Error("missing handler")'
-node --experimental-transform-types test.mjs --real
-node --experimental-transform-types --test test.mjs verifier.test.mjs ../packages/checks/checks.test.mjs
+node --input-type=module -e 'import worker from "./index.ts"; if(!worker.fetch || !worker.queue || !worker.scheduled) throw Error("missing handler")'
+node test.mjs --real
+node --test test.mjs ../packages/checks/checks.test.mjs
 ```
 
 仓库改名后，旧名称的非 PR 事件按稳定 ID 转为当前仓库巡检。PR 验收评论事件延迟入队后调用 checks 重新取证。禁止将带管理权限的令牌交给业务工作流。上线前用隔离仓验证双 App 权限，特别核对 core 实际用于创建根提交、分支和 PR 的身份。模拟根提交失败只能验证失败重试，不能证明 GitHub 接受空仓 Contents API 写入或签名有效。
 
 ## 重检范围与时效
 
-- PR 事件及 PR 下新建的 `/tekal ` 评论触发本 PR 重检。编辑和删除也触发，包括删除批准或凭据、将命令改为普通文字。普通请求按仓库和 PR 合并同一 10 秒窗口；关键 PR 评论（含 approve、receipt、revoke 及编辑/删除）按 GitHub delivery ID 独立入队，同一 delivery 仍幂等。不同投递不会互相吞掉，同窗撤销完成后必须再次读取当前评论与撤销表，不能复用窗口内旧检查。延迟 10 秒后读取 GitHub 当前数据。已入库的撤销时间不受评论删除影响。
+- PR 事件及 PR 下新建的 `/tekal ` 评论触发本 PR 重检。编辑和删除也触发，包括删除批准、将命令改为普通文字。普通请求按仓库和 PR 合并同一 10 秒窗口；关键 PR 评论（含 approve、approve-close、revoke 及编辑/删除）按 GitHub delivery ID 独立入队，同一 delivery 仍幂等。不同投递不会互相吞掉，同窗撤销完成后必须再次读取当前评论与撤销表，不能复用窗口内旧检查。延迟 10 秒后读取 GitHub 当前数据。已入库的撤销时间不受评论删除影响。
 - Issue 及依赖变更按来源仓库每分钟合并，延迟 60 秒后扫描组织公开仓库的全部开放 PR，以覆盖跨仓引用及间接影响。每个目标仓同一窗口只扫描一次。普通 Issue 评论忽略。PR 和依赖重检消息仅保留签名任务标识及仓库 ID，原始评论不入队。新仓接入仅传最小公开仓库投影（不含评论、正文、发送者和额外字段）。
 - 每小时 UTC 第 02、17、32、47 分钟独立补扫，按创建时间顺序每页 25 个 PR。分页期间列表变化可能导致漏项，后续巡检补偿。跳过私有、归档、禁用和 fork 仓库。列仓仅 Metadata 读，列 PR 增加 Pull requests 读。重检仅使用目标单仓 Governance 令牌，增加 Issues、组织 Members 读及 Checks 写，不请求 Automation 或管理写权限。依赖不可读时不能据此放行。
 - 保持消费者并发和批大小均为 1。PR 取证后不再固定等待 20 秒，避免一个仓库阻塞其他仓库；按 GitHub 限流和队列积压调整消费者。单次检查包含多次 API 请求，仍需监控最老消息年龄、死信和 API 配额。
-- 验收凭据最长有效 30 分钟。GitHub 已发布的成功检查不会随凭据到期自动失效。15 分钟是调度周期，另有事件投递、排队、分页、重试和故障恢复时间，没有硬性失效上界。合并前须确认最新取证时间、目标提交、批准和凭据仍有效。撤销、依赖变更、过期或服务异常时暂停合并，等新检查完成。禁止据此开启无人自动合并。
+- 管理员审批评论及撤销记录长期保留；每次合并前须确认最新检查结论、目标提交与授权状态仍有效。撤销、依赖变更或服务异常时暂停合并，等新检查完成。禁止据此开启无人自动合并。
 
 ## 安装令牌权限
 
@@ -101,6 +101,7 @@ node --experimental-transform-types --test test.mjs verifier.test.mjs ../package
 | Governance 跨仓 Issue 只读 | Issues、Pull requests | 无 |
 | Governance PR 重检 | Pull requests、Issues、Members | Checks |
 | Governance 接入和配置修复 | Contents、Pull requests | Issues、Administration |
+| Governance 验证 `/tekal sync` 作者 | Members | 无 |
 | Automation 初始化、分支及接入 PR | 无 | Contents、Pull requests |
 
 Administration 用于规则集、仓库设置、Secret Scanning 和推送保护开关、Dependabot 告警及自动安全修复开关。不授予读取告警详情、Secrets 或 Workflows 写权限。跨仓公开 Issue 若无法读取，停止验收。参考 [GitHub 仓库 API](https://docs.github.com/en/rest/repos/repos)。
@@ -110,7 +111,7 @@ Administration 用于规则集、仓库设置、Secret Scanning 和推送保护�
 Worker 按向后兼容方式调用共享模块：
 
 - `check(repo, governanceToken, automationToken, number, event, revocations?, resolveReadToken?)`：第七参数为可选 `(repo: string) => Promise<string>`。仅跨仓主 Issue 读取时调用；解析器只签发目标单仓、含 Metadata/Issues/Pull requests 读权限的 Governance installation token，并在返回前回读稳定仓库 ID、组织及公开、非归档、非 fork 状态。checks 收到 token 后仍须回读仓库 ID 和组织，严禁把当前 PR 的管理令牌跨仓传递。
-- `reconcile(repo, governanceToken, automationToken, event, options?)`：第五参数为可选 `{ governanceAppId?: number, resolveReadToken?: (repo: string) => Promise<string> }`。Worker 传入 `Number(GOV_ID)` 和上述解析器；旧四参调用保持有效。
+- `reconcile(repo, governanceToken, automationToken, event, options?)`：第五参数为可选 `{ governanceAppId?: number, governanceBotId?: number, resolveReadToken?: (repo: string) => Promise<string>, revocations?: RevocationStore }`。Worker 传入 `Number(GOV_ID)`、`Number(BOT_IDS.split(',')[0])` 和上述解析器；旧四参调用保持有效。
 
 上述第七/第五参数已与 `../packages/checks` 和 `../packages/core` 同步集成。双 App 隔离、审批/撤销存储和禁止自动合并保持不变。漂移、待验、权限不足或临时故障均不得表述为治理合规。
 

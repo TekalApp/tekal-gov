@@ -1,6 +1,6 @@
 import {files, mergeManagedFile} from './files.ts'
-import {check} from '../checks/index.ts'
-import {appliesToMain, CHECKS_NAME, desiredRuleset, evaluateRulesets, REPO_CHECKS_NAME, RULESET_NAME} from './policy.ts'
+import {check,type RevocationStore} from '../checks/index.ts'
+import {appliesToMain, CHECKS_NAME, desiredChecksRuleset, desiredRuleset, evaluateRulesets, REPO_CHECKS_NAME, RULESET_NAME} from './policy.ts'
 
 export {evaluateRulesets} from './policy.ts'
 
@@ -8,14 +8,18 @@ const ORG = 'TekalApp'
 const API = 'https://api.github.com'
 const ISSUE_MARKER = '<!-- tekal-governance:onboarding:v1 -->'
 const PR_MARKER = '<!-- tekal-governance:pull-request:v1 -->'
+const CHECKLIST_START = '<!-- tekal-governance:checklist -->'
+const CHECKLIST_END = '<!-- /tekal-governance:checklist -->'
+const COMPLETED_MARKER = '<!-- tekal-governance:completed:v1 -->'
 const REPORT_START = '<!-- tekal-governance:report -->'
 const REPORT_END = '<!-- /tekal-governance:report -->'
 const sha256 = (value:unknown):value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 const slug = /^[a-z0-9_.-]+$/i
 const encode = (value:unknown) => new TextEncoder().encode(JSON.stringify(value))
 
+export class ReconcileError extends Error {}
 function requireValue(condition:unknown, message = '治理目标或响应无效'):asserts condition {
-  if (!condition) throw Error(message)
+  if (!condition) throw new ReconcileError(message)
 }
 function validRepo(value:string) {
   return typeof value === 'string' && value.length <= 100 && slug.test(value) && value !== '.' && value !== '..'
@@ -41,12 +45,13 @@ export type ReconcileOptions = {
   governanceAppId?: number
   governanceBotId?: number
   resolveReadToken?: (repo: string) => Promise<string>
+  revocations?: RevocationStore
 }
 type Report = {
   repository:string, repositoryId:number, status:string, issue:number, issueCreated:boolean,
   issueUpdated:boolean,
   rootCommit:string|null, ruleset:Record<string, unknown>|null, pullRequest:Record<string, unknown>|null,
-  requiredChecksActivated:false, autoMerge:false, drift:string[], omittedDrift:number,
+  requiredChecksActivated:boolean, autoMerge:false, drift:string[], omittedDrift:number,
   managedFiles:string[], error?:string
 }
 
@@ -75,8 +80,8 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     const number = event.number ?? event.pull_request.number
     requireValue(Number.isSafeInteger(number) && number > 0, 'PR 编号无效')
     return options.resolveReadToken
-      ? Reflect.apply(check, undefined, [repo, governanceToken, automationToken, number, event, undefined, options.resolveReadToken])
-      : check(repo, governanceToken, automationToken, number, event)
+      ? Reflect.apply(check, undefined, [repo, governanceToken, automationToken, number, event, options.revocations, options.resolveReadToken])
+      : check(repo, governanceToken, automationToken, number, event, options.revocations)
   }
 
   async function api(path:string, token:string|null = governanceToken, method = 'GET', body?:unknown, allow404 = false):Promise<any> {
@@ -121,12 +126,50 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     if (report.drift.length < 100) report.drift.push(value)
     else report.omittedDrift++
   }
+  let mainVerified = false
+  let managedPrepared = false
+  let settingsVerified = false
+  function renderChecklist(report:Report) {
+    const hasDrift = (value:string) => report.drift.includes(value)
+    const mainOk = mainVerified && !hasDrift('existing-main-commit-unverified')
+    const mainNote = report.rootCommit
+      ? `（已创建签名根提交 \`${report.rootCommit.slice(0, 12)}\`）`
+      : (mainOk ? '' : '（待处理）')
+    const baselineOk = Boolean(report.ruleset) &&
+      !hasDrift('existing-main-protection-not-managed') && !hasDrift('ruleset-readback-mismatch')
+    const baselineNote = report.ruleset?.id ? `（Ruleset ID：${report.ruleset.id}）` : ''
+    const hasManagedDrift = report.drift.some(item => item.startsWith('managed-file:'))
+    const managedOk = managedPrepared && !hasManagedDrift && report.pullRequest === null
+    const prNote = report.pullRequest?.number
+      ? `（PR #${report.pullRequest.number}${typeof report.pullRequest.url === 'string' ? ` ${report.pullRequest.url}` : ''}）`
+      : ''
+    const checksOk = report.requiredChecksActivated === true
+    const checksNote = report.ruleset?.checksId
+      ? `（Ruleset ID：${report.ruleset.checksId}）`
+      : (checksOk ? '' : '（等待受管文件 PR 合并且无漂移后自动激活）')
+    return [
+      `- [x] 核对仓库身份、公开性、非 fork、非归档与 SHA-256 对象格式（仓库 ID：\`${report.repositoryId}\`）`,
+      `- [${mainOk ? 'x' : ' '}] 主分支 \`main\` 签名提交核验${mainNote}`,
+      `- [${settingsVerified ? 'x' : ' '}] 仓库配置与安全基线（仅 Squash 合并、\`delete_branch_on_merge\`、Secret Scanning 与推送保护、\`private-vulnerability-reporting\`、Actions 默认只读与禁审 PR、Dependabot 告警与自动安全更新）`,
+      `- [${baselineOk ? 'x' : ' '}] 基线分支规则集 \`${RULESET_NAME}\`${baselineNote}`,
+      `- [${managedOk ? 'x' : ' '}] 受管文件同步（6 个受管文件）${prNote}`,
+      `- [${checksOk ? 'x' : ' '}] 必需检查规则集 \`${CHECKS_NAME}\`${checksNote}`
+    ].join('\n')
+  }
   function issueBody(original:string, report:Report) {
     const marker = original.indexOf(REPORT_START)
     const end = original.indexOf(REPORT_END, marker)
     requireValue(marker < 0 || end >= 0, '漂移报告标记不完整')
     const suffix = marker < 0 ? '\n' : original.slice(end + REPORT_END.length)
-    const prefix = (marker < 0 ? original : original.slice(0, marker)).trimEnd()
+    let prefix = (marker < 0 ? original : original.slice(0, marker)).trimEnd()
+    const listStart = prefix.indexOf(CHECKLIST_START)
+    const listEnd = listStart < 0 ? prefix.indexOf(CHECKLIST_END) : prefix.indexOf(CHECKLIST_END, listStart)
+    requireValue((listStart < 0 && listEnd < 0) || (listStart >= 0 && listEnd >= 0), '工作清单标记不完整')
+    if (listStart >= 0 && listEnd >= 0) {
+      prefix = prefix.slice(0, listStart) +
+        `${CHECKLIST_START}\n${renderChecklist(report)}\n${CHECKLIST_END}` +
+        prefix.slice(listEnd + CHECKLIST_END.length)
+    }
     const {issueUpdated: _internal, ...publicReport} = report
     void _internal
     return `${prefix}\n\n${REPORT_START}\n\`\`\`json\n${JSON.stringify(publicReport, null, 2)}\n\`\`\`\n${REPORT_END}${suffix}`
@@ -135,10 +178,22 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     if (shared || issue.state !== 'open') return
     const body = issueBody(issue.body || '', report)
     requireValue(body.length <= 65000, '漂移报告过长')
-    if (body !== issue.body) {
-      const updated = await api(`/repos/${ORG}/${repo}/issues/${issue.number}`, governanceToken, 'PATCH', {body})
+    const shouldClose = report.status === 'active' && report.pullRequest === null
+    if (body !== issue.body || shouldClose) {
+      const patch:Record<string, unknown> = shouldClose
+        ? {body, state: 'closed', state_reason: 'completed'}
+        : {body}
+      const updated = await api(`/repos/${ORG}/${repo}/issues/${issue.number}`, governanceToken, 'PATCH', patch)
       requireValue(updated?.number === issue.number && typeof updated.body === 'string', '接入 Issue 更新失败')
       issue.body = updated.body
+      if (shouldClose) {
+        if (typeof updated.state === 'string') issue.state = updated.state
+        const confirmBody = `${COMPLETED_MARKER}\n` +
+          `✅ 仓库治理同步与必需检查激活已全部完成（${ORG}/${repo}，仓库 ID \`${report.repositoryId}\`）。\n\n` +
+          `### 已完成工作清单\n\n${renderChecklist(report)}\n\n` +
+          '本接入 Issue 已自动关闭为 `completed`。'
+        await api(`/repos/${ORG}/${repo}/issues/${issue.number}/comments`, governanceToken, 'POST', {body: confirmBody})
+      }
     }
     report.issueUpdated = true
   }
@@ -180,9 +235,15 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
   if (preflightRef) requireValue(sha256(preflightRef?.object?.sha), '仓库不是 SHA-256')
   else requireValue(repository.size === 0 && repository.default_branch === 'main', 'main 缺失且不能确认是空仓')
   const initialIssueBody = `${ISSUE_MARKER}\n# 治理接入：${repo}\n\n` +
-    '本 Issue 由 Tekal governance 自动维护。接入期间禁止自动合并；必需检查仅在真实正反例验证后激活。\n\n' +
-    '- [ ] 核对公开、非 fork、非归档及 SHA-256\n- [ ] 空仓签名根提交（如适用）\n' +
-    '- [ ] 回读仓库设置与规则集\n- [ ] 创建或复用受管文件 PR\n- [ ] 完成真实正反例验证后再激活必需检查\n'
+    '本 Issue 由 Tekal governance 自动维护。接入期间禁止自动合并；受管文件 PR 合并后自动激活必需检查并关单。\n\n' +
+    `${CHECKLIST_START}\n` +
+    '- [ ] 核对仓库身份、公开性、非 fork、非归档与 SHA-256 对象格式\n' +
+    '- [ ] 主分支 `main` 签名提交核验\n' +
+    '- [ ] 仓库配置与安全基线\n' +
+    `- [ ] 基线分支规则集 \`${RULESET_NAME}\`\n` +
+    '- [ ] 受管文件同步（6 个受管文件）\n' +
+    `- [ ] 必需检查规则集 \`${CHECKS_NAME}\`\n` +
+    `${CHECKLIST_END}\n`
   const shared = ['tekal-app', '.github', 'tekal-gov'].includes(repo)
   if (shared) {
     const identity = await readShared('/repos/TekalApp/tekal-gov')
@@ -251,13 +312,39 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
 
   async function continueReconcile() {
     const base = await reconcileRepository()
+    mainVerified = true
     const tree = await prepareTree(base.treeSha)
+    managedPrepared = true
     await reconcileSettings()
-    await reconcileRuleset()
+    settingsVerified = true
+    const rulesetState = await reconcileRuleset()
     report.managedFiles = tree.changed.length ? tree.changed.map(entry => entry.path) : []
     for (const path of tree.changed.map(entry => entry.path)) addDrift(report, `managed-file:${path}`)
     await reconcilePull(base.sha, tree.treeSha, tree.changed.length > 0)
-    report.status = report.drift.length || report.omittedDrift ? 'needs-review' : 'pending-live-validation'
+    if (rulesetState.compliant && rulesetState.hasChecks) {
+      report.requiredChecksActivated = true
+    } else if (rulesetState.compliant && !rulesetState.hasChecks &&
+      options.governanceAppId !== undefined &&
+      report.drift.length === 0 && report.omittedDrift === 0 &&
+      tree.changed.length === 0 && report.pullRequest === null) {
+      const createdChecks = await api(`${root}/rulesets`, governanceToken, 'POST', desiredChecksRuleset(options.governanceAppId))
+      requireValue(Number.isSafeInteger(createdChecks?.id) && createdChecks.id > 0, '必需检查规则集创建响应无效')
+      const actualChecks = await api(`${root}/rulesets/${createdChecks.id}`)
+      const checksVerified = evaluateRulesets([...rulesetState.rulesets, actualChecks], repo, options.governanceAppId).status === 'compliant'
+      if (checksVerified) {
+        report.requiredChecksActivated = true
+        report.ruleset = {
+          ...(report.ruleset ?? {}),
+          status: 'baseline-and-checks-active',
+          checksId: createdChecks.id
+        }
+      } else {
+        addDrift(report, 'checks-ruleset-readback-mismatch')
+      }
+    }
+    report.status = report.drift.length || report.omittedDrift
+      ? 'needs-review'
+      : (report.requiredChecksActivated ? 'active' : 'pending-activation')
   }
 
   async function verifiedCommit(message:string, tree:string, parents?:string[]) {
@@ -296,7 +383,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
   }
 
   async function reconcileSettings() {
-    const desired = {allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: false}
+    const desired = {allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: false, delete_branch_on_merge: true}
     const matches = (data:any) => Object.entries(desired).every(([k,v]) => data?.[k] === v)
     const security = {secret_scanning:{status:'enabled'}, secret_scanning_push_protection:{status:'enabled'}}
     const secure = (data:any) => Object.keys(security).every(k => data?.security_and_analysis?.[k]?.status === 'enabled')
@@ -306,6 +393,27 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       const updated = await api(root)
       requireValue(matches(updated) && secure(updated), '仓库配置未生效')
     }
+    const pvr = root + '/private-vulnerability-reporting'
+    let pvrStatus = await api(pvr, governanceToken)
+    requireValue(typeof pvrStatus?.enabled === 'boolean', '无法读取私密漏洞报告配置')
+    if (!pvrStatus.enabled) {
+      await api(pvr, governanceToken, 'PUT')
+      pvrStatus = await api(pvr, governanceToken)
+    }
+    requireValue(pvrStatus?.enabled === true, '私密漏洞报告未生效')
+    const actions = root + '/actions/permissions/workflow'
+    const workflowDesired = {default_workflow_permissions:'read',can_approve_pull_request_reviews:false}
+    let workflow = await api(actions, governanceToken)
+    requireValue(workflow && typeof workflow.default_workflow_permissions==='string' &&
+      typeof workflow.can_approve_pull_request_reviews==='boolean','无法读取 Actions 工作流权限')
+    if (workflow.default_workflow_permissions!==workflowDesired.default_workflow_permissions ||
+        workflow.can_approve_pull_request_reviews!==workflowDesired.can_approve_pull_request_reviews) {
+      await api(actions, governanceToken, 'PUT', workflowDesired)
+      workflow = await api(actions, governanceToken)
+    }
+    requireValue(workflow?.default_workflow_permissions===workflowDesired.default_workflow_permissions &&
+      workflow?.can_approve_pull_request_reviews===workflowDesired.can_approve_pull_request_reviews,
+      'Actions 工作流权限未生效')
     const alerts = root + '/vulnerability-alerts'
     if (await api(alerts, governanceToken, 'GET', undefined, true) === false) {
       await api(alerts, governanceToken, 'PUT')
@@ -321,7 +429,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     requireValue(status?.enabled === true && status.paused === false, 'Dependabot 安全更新未生效')
   }
 
-  async function reconcileRuleset() {
+  async function reconcileRuleset(): Promise<{rulesets:any[], compliant:boolean, hasChecks:boolean, checksId?:number}> {
     const rulesets = []
     for (const summary of await all(root + '/rulesets')) {
       if (summary.target !== 'branch') continue
@@ -333,16 +441,21 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     const evaluation = evaluateRulesets(rulesets, repo, options.governanceAppId)
     const existing = rulesets.filter(rule => appliesToMain(rule) || rule.name === RULESET_NAME || rule.name === CHECKS_NAME || rule.name === REPO_CHECKS_NAME)
     const named = rulesets.find((item:any) => item.name === RULESET_NAME)
+    const checks = rulesets.find((item:any) => item.name === CHECKS_NAME)
     if (existing.length) {
       const actual = named ?? existing[0]
       const verified = evaluation.status === 'compliant'
-      report.ruleset = {status: verified ? 'existing-and-verified' : 'existing-protection-preserved', id: actual.id,
-        rules: Array.isArray(actual.rules) ? actual.rules.map((rule:any) => rule.type) : []}
+      report.ruleset = {
+        status: verified ? (checks ? 'baseline-and-checks-active' : 'existing-and-verified') : 'existing-protection-preserved',
+        id: actual.id,
+        ...(checks && Number.isSafeInteger(checks.id) ? {checksId: checks.id} : {}),
+        rules: Array.isArray(actual.rules) ? actual.rules.map((rule:any) => rule.type) : []
+      }
       if (evaluation.status !== 'compliant' && !evaluation.drift.includes('existing-main-protection-not-managed')) {
         addDrift(report, 'existing-main-protection-not-managed')
       }
       for (const value of evaluation.drift) addDrift(report, value)
-      return
+      return {rulesets, compliant: verified, hasChecks: Boolean(checks), checksId: checks?.id}
     }
     const created = await api(`${root}/rulesets`, governanceToken, 'POST', desiredRuleset())
     requireValue(Number.isSafeInteger(created?.id) && created.id > 0, '规则集创建响应无效')
@@ -351,6 +464,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     report.ruleset = {status: verified ? 'created-and-verified' : 'created-needs-review', id: created.id,
       rules: Array.isArray(actual?.rules) ? actual.rules.map((rule:any) => rule.type) : []}
     if (!verified) addDrift(report, 'ruleset-readback-mismatch')
+    return {rulesets: [actual], compliant: verified, hasChecks: false}
   }
 
   async function prepareTree(baseTree:string) {

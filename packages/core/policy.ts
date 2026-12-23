@@ -26,6 +26,22 @@ export function desiredRuleset(): Record<string, unknown> {
   }
 }
 
+export function desiredChecksRuleset(appId: number): Record<string, unknown> {
+  if (typeof appId !== 'number' || !Number.isSafeInteger(appId) || appId <= 0) {
+    throw new RangeError('Invalid governance App ID')
+  }
+  return {
+    name: CHECKS_NAME, target: 'branch', enforcement: 'active', bypass_actors: [],
+    conditions: {ref_name: {include: ['refs/heads/main'], exclude: []}},
+    rules: [
+      {type: 'required_status_checks', parameters: {
+        strict_required_status_checks_policy: true,
+        required_status_checks: [{context: 'tekal/governance', integration_id: appId}]
+      }}
+    ]
+  }
+}
+
 function equal(actual: unknown, expected: unknown): boolean {
   if (Object.is(actual, expected)) return true
   if (Array.isArray(expected)) return Array.isArray(actual) && actual.length === expected.length &&

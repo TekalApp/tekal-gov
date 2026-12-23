@@ -1,35 +1,112 @@
 # 接入、巡检与恢复手册
 
-## 验证状态
+## 当前架构
 
-三仓（`.github`、`tekal-gov`、`tekal-app`）已完成 SHA-256、签名、Squash、原生类型、双规则集必需检查、新仓自动接入与漂移修复线上验收，并已开启 `private-vulnerability-reporting` 与 `delete_branch_on_merge`、安装本机 `commit-msg` Hook；`tekal-governance` Worker 当前线上版本为 `5645630d-a36b-4cb5-85ea-9d9291df3284`（详见[M0 实测快照](M0.md)）。文档自检不能替代线上验收，变更或故障恢复后仍须重新回读实测。
+治理已重构为纯 GitHub 端 + Cloudflare Worker 端架构（PR 审批协议 `tekal-v4`），**无需在本地安装或运行任何 `tekal` CLI、签发脚本或验收私钥**。
 
-仓库如需在 `main` 上额外增加 CI 必需检查（不得重复或替代 `tekal/governance`），可新建独立加严型 Ruleset `Tekal repository required checks`（`target: branch`、`enforcement: active`、`bypass_actors: []`、`strict_required_status_checks_policy: true`，每项检查须显式绑定正整数 `integration_id`）。**注意**：须先合并并重新部署新版 Cloudflare Worker，再在目标仓启用该扩展规则集，避免旧版本巡检误报漂移。
+- 双 GitHub App 均以 `All repositories` 安装至 `TekalApp`：`tekalapp-governance`（App ID `6322664`）负责配置管理、Issue/里程碑、规则集与 `tekal/governance` 检查；`tekal-automation`（App ID `6281930`）仅负责空仓签名根提交、受管分支与接入 PR。
+- Cloudflare Worker `tekal-governance`（`https://gov.tekal.app/github`）接收 Webhook、执行幂等 `reconcile`、维护 D1 撤销账本与 15 分钟 PR 巡检 / 6 小时配置巡检。
+- 新仓默认自动补齐：`allow_squash_merge: true`、`allow_merge_commit: false`、`allow_rebase_merge: false`、`delete_branch_on_merge: true`、Secret Scanning 与推送保护、`private-vulnerability-reporting`、Actions 默认只读与禁止工作流审批 PR、Dependabot 告警与自动安全更新、`Tekal main baseline` 规则集与受管文件接入 PR。
+- **线上部署提示**：本次重构移除 `VERIFIER_PUBLIC_KEY` 依赖，并新增 `pull_request` 合并触发 `:sync:`、Issue 评论 `/tekal sync`、`delete_branch_on_merge` / `private-vulnerability-reporting` 自动修复以及受管文件齐备后自动激活 `Tekal governance required checks`。部署新 Worker 后再按下方流程使用。
 
-## 首次实施
+仓库如需在 `main` 上额外增加 CI 必需检查（不得重复或替代 `tekal/governance`），可新建独立加严型 Ruleset `Tekal repository required checks`（`target: branch`、`enforcement: active`、`bypass_actors: []`、`strict_required_status_checks_policy: true`，每项检查须显式绑定正整数 `integration_id`）。仓内 Actions 工作流产生的必需检查，对持有 `contents` 或 `workflows` 写权限的主体可以在 PR 分支修改工作流后自证通过；这类扩展的加严价值限于没有写权限的外部贡献者。需要对这类主体也生效时，应使用组织级必需工作流或外部 App 产出的检查。`tekal/governance` 绑定外部 App，不受此限制。
 
-在 tekal-gov 复用里程碑「M0 组织治理搭建与新仓自动接入」（GitHub 编号 1）。先查重，仅安排以下四项，后续按结果细化。
+## 流程一：GitHub 网页端 / API 建仓（全自动）
 
-| 类型 | 标题 | 验收要点 |
-|---|---|---|
-| Task | 初始化组织公共仓、治理仓及业务仓 | 三仓配置回读与入口验证 |
-| Spike | 验证 SHA-256、签名提交与合并兼容性 | 限一次完整合并链路，记录各阶段签名 |
-| Spike | 验证单人维护下的审批与自动合并机制 | 限本人和机器人各一条链路，验证旧批准失效 |
-| Design | 确定组织治理基线、权限边界及恢复机制 | 记录权限取舍及恢复路径 |
+1. 在 `TekalApp` 组织下创建 **Public、非 fork、SHA-256 对象格式、默认分支 `main` 的空仓**（不要勾选自动生成 README / `.gitignore` / License，也不要自建 `.github/ISSUE_TEMPLATE/`，以继承 `TekalApp/.github` 的五类原生表单）。
+2. Worker 收到 `repository.created` 后自动完成第一阶段接入：
+   - 创建或复用里程碑 `M0 组织治理搭建与新仓自动接入` 与接入 Task 单 `治理接入：<repo>`（含脱敏 JSON 报告）。
+   - 由 `tekal-automation` 创建经过 GitHub 验证的签名根提交（`README.md`）。
+   - 自动对齐全部仓库设置、安全开关与 Actions 权限（含 `delete_branch_on_merge` 与 `private-vulnerability-reporting`）。
+   - 创建基线规则集 `Tekal main baseline`（禁删、禁强推、线性历史、需 PR、需解决讨论、仅 Squash、需签名）。
+   - 创建受管文件接入 PR `chore(governance): 接入 <repo>`（6 个受管文件，引用 `Refs #<接入Issue>`）。
+3. 在 GitHub 网页审核并在接入 PR 点击 **Squash and merge**。
+4. PR 合入 `main` 后，Worker 收到 `pull_request`（`closed`、`merged: true`、`base.ref: main`）事件，立即执行同步：
+   - 确认基线合规、主提交签名有效、受管文件全部齐备且无开放受管 PR 后，自动创建 `Tekal governance required checks`（绑定 `tekal/governance` 与 Governance App ID `6322664`）。
+   - 自动将接入 Issue 标记为 `completed` 关闭并回填终态 JSON 报告。
 
-## 新仓与存量仓
+> 任一环节存在漂移（例如非受管规则集、未签名主提交或受管文件冲突）时，Worker **不会**自动激活必需检查，也不会自动关闭接入 Issue，避免锁死仓库。
 
-1. 收到 repository.created 或巡检发现遗漏后，核验归属、公开性、归档状态、安装权限和对象格式。跳过非目标仓。SHA-1 或格式未知时报告并暂停，不降级、不删除、不重建。
-2. 创建或复用接入 Issue，保存脱敏配置快照。仅空仓创建签名根提交，回读 main 和签名。已有内容先比较差异，禁止覆盖业务文件。
-3. 启用基础保护和仅 Squash 设置。核对标签、Dependabot、Secret Scanning、Actions 最小权限与依赖安全。记录不可用项及影响。
-4. 通过接入 PR 分发受管文件。验证模板继承、正常检查通过及缺失 Issue、违规署名、伪造凭据、错误检查来源被拒。验证期间暂停常规合并。
-5. 确认可信检查可上报后绑定来源并启用最终规则。回读规则、验证阻断和批准路径，再按规范合并。核对最终签名、引用和关闭状态，回填证据。
-6. 定期对比版本、文件和规则。重复投递不得重复建单或建 PR。模拟漏接后验证巡检补偿。升级先在 tekal-app 试点，失败暂停推广。
+## 流程二：本地 `gh` 命令直接操作（零新增命令）
+
+### 日常建仓与接入（驱动 Worker）
+
+```sh
+# 1. 创建公开 SHA-256 空仓（自动触发 Worker 完成第一阶段接入）
+gh api -X POST /orgs/TekalApp/repos \
+  -f name=<repo> -f visibility=public -f hash_algorithm=sha256 -F auto_init=false
+
+# 2. 查看并 Squash 合并自动生成的接入 PR（合并后自动激活必需检查并关单）
+gh pr list -R TekalApp/<repo>
+gh pr merge <pr号> -R TekalApp/<repo> --squash
+
+# 3. 可选：在任意开放 Issue 评论 /tekal sync，手动触发管理员核验同步
+gh issue comment <issue号> -R TekalApp/<repo> --body "/tekal sync"
+```
+
+### 纯 `gh api` 核验与应急命令
+
+```sh
+# 核对对象格式（必须为 sha256）
+gh api /repos/TekalApp/<repo>/hash-algorithm
+
+# 核对仓库合并选项与自动删分支
+gh api /repos/TekalApp/<repo> \
+  --jq '{visibility,default_branch,allow_squash_merge,allow_merge_commit,allow_rebase_merge,delete_branch_on_merge}'
+
+# 核对私密漏洞报告与 Actions 工作流权限
+gh api /repos/TekalApp/<repo>/private-vulnerability-reporting
+gh api /repos/TekalApp/<repo>/actions/permissions/workflow
+
+# 核对生效分支规则集
+gh api /repos/TekalApp/<repo>/rulesets
+gh api /repos/TekalApp/<repo>/rules/branches/main
+
+# 应急手动补齐设置（仅在 Worker 不可用时使用）
+gh api -X PATCH /repos/TekalApp/<repo> \
+  -F allow_squash_merge=true -F allow_merge_commit=false -F allow_rebase_merge=false -F delete_branch_on_merge=true
+gh api -X PUT /repos/TekalApp/<repo>/private-vulnerability-reporting
+gh api -X PUT /repos/TekalApp/<repo>/actions/permissions/workflow \
+  -f default_workflow_permissions=read -F can_approve_pull_request_reviews=false
+```
+
+## 日常 PR 审批（纯 GitHub / `gh` 评论）
+
+每个开放非草稿 PR 的 `tekal/governance` 检查在未获授权时，会直接在 Check Run 摘要中打印精确的审批命令（已绑定仓库 ID、Issue、PR、base/head SHA、规则版本 `tekal-v4`、Issue 与 PR 正文摘要、`Refs/Closes` 模式）：
+
+- 中间 PR（`Refs #N`）：由组织所有者发表**未编辑** PR 评论：
+  ```sh
+  gh pr comment <pr号> -R TekalApp/<repo> --body "/tekal approve <摘要>"
+  ```
+- 最终交付 PR（`Closes #N`，须确认无待发布/待部署/待跨仓验证）：
+  ```sh
+  gh pr comment <pr号> -R TekalApp/<repo> --body "/tekal approve-close <摘要>"
+  ```
+- 撤销授权（写入 D1 永久账本并触发失败重检；删除评论无法恢复旧授权）：
+  ```sh
+  gh pr comment <pr号> -R TekalApp/<repo> --body "/tekal revoke"
+  ```
+
+检查通过后由所有者手动 **Squash merge**；所有风险等级保持 `autoMerge: false`。
+
+## 一次性全局 Git 签名配置（换机一次）
+
+无需按仓安装任何工具或 Hook。新设备一次性执行标准 Git 配置即可对所有克隆仓生效：
+
+```sh
+git config --global gpg.format ssh
+git config --global commit.gpgsign true
+git config --global user.signingkey ~/.ssh/<你的签名公钥>.pub
+```
+
+## 受管文件变更说明
+
+受管段文本发生变化时，`mergeManagedFile` 无法把新文本自动合并进旧文件，会以「受管文件冲突」中止，不会写坏文件。此类变更须让新版治理服务的部署与消费仓的受管文件更新尽量同批完成；其间巡检对该仓报冲突属预期。
 
 ## 故障恢复
 
-- 事件遗漏或限流时检查投递记录、安装范围及限流重试时间。恢复后重放或巡检，从首个未通过步骤续跑。
+- 事件遗漏或限流时检查投递记录、安装范围及限流重试时间。可在 GitHub App 重投，或在任意 Issue 评论 `/tekal sync` 触发管理员验证同步，或等待下一次 6 小时配置巡检。
 - 检查失联时暂停合并，核对 App 来源、权限和服务版本。恢复可信服务后重新检查，禁止移除必需检查放行。
-- 配置漂移时比对最近验证快照，保留无关设置。经所有者批准恢复受影响配置，文件通过回退 PR 恢复。重跑正反例并回读。定时巡检遇到既有三仓（`shared`）或已关单仓库的非受管文件类漂移时，除输出脱敏结构化日志 `tekal.drift` 外，会在目标仓幂等维护唯一开放告警单 `治理配置漂移告警：<repo>`（标记 `<!-- tekal-governance:drift:v1 -->`）。
-- 凭据泄露时停用相关自动化，撤销并轮换受影响凭据，更新可信来源，作废旧验收，审计影响范围后重新验收。
+- 配置漂移时比对最近验证快照，保留无关设置。经所有者批准通过 `/tekal sync` 或应急 `gh api` 恢复受影响配置，文件通过回退 PR 恢复。定时巡检遇到既有三仓（`shared`）或已关单仓库的非受管文件类漂移时，除输出脱敏结构化日志 `tekal.drift` 外，会在目标仓幂等维护唯一开放告警单 `治理配置漂移告警：<repo>`（标记 `<!-- tekal-governance:drift:v1 -->`）。
+- 凭据泄露时停用相关自动化，撤销并轮换受影响凭据，作废旧授权并审计影响范围后重新验收。
 - 每次演练或恢复在原 Issue 记录时间、仓库 ID、规则版本、提交、步骤、预期、实测、脱敏证据链接和遗留风险。未验证项保持待验。

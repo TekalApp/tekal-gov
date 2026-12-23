@@ -1,10 +1,11 @@
 import {registerHooks} from 'node:module'
-import {database} from './fixture.mjs'
+import {createD1} from '../tests/integration/d1.mjs'
+import {resolve} from 'node:path'
 import {generateKeyPairSync,createHmac,randomUUID} from 'node:crypto'
 import assert from 'node:assert/strict'
 const real=process.argv.includes("--real")
 if(!real) registerHooks({resolve(spec,ctx,next){
-  if(spec==='../packages/core/index.ts') return {shortCircuit:true,url:'data:text/javascript,export const reconcile=async(...args)=>{globalThis.calls.push(args);if(globalThis.reconcileGate)await globalThis.reconcileGate}'}
+  if(spec==='../packages/core/index.ts') return {shortCircuit:true,url:'data:text/javascript,export class ReconcileError extends Error{};export const reconcile=async(...args)=>{globalThis.calls.push(args);if(globalThis.reconcileGate)await globalThis.reconcileGate}'}
   return next(spec,ctx)
 }})
 globalThis.calls=[]
@@ -13,9 +14,9 @@ const worker=(await import('./index.ts')).default
 const pem=()=>generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({format:'pem',type:'pkcs8'})
 const jobs=[], delays=[], grants=[], outcomes=[]
 const env={GOV_KEY:pem(),AUTO_KEY:pem(),GOV_ID:'1',AUTO_ID:'2',GOV_INSTALL:'11',AUTO_INSTALL:'22',
- VERIFIER_PUBLIC_KEY:generateKeyPairSync("ed25519").publicKey.export({format:"pem",type:"spki"}),QUEUE_SECRET:randomUUID(),
+ QUEUE_SECRET:randomUUID(),
  ORG_ID:'3',BOT_IDS:'9,10',WEBHOOK_SECRET:randomUUID(),EVENTS:{send:(j,o)=>{delays.push(o.delaySeconds);jobs.push(JSON.parse(JSON.stringify(j)))}},
- DB:database()}
+ DB:createD1(resolve(import.meta.dirname,'..'))}
 const account={login:'TekalApp',id:3}
 const repository={fork:false,archived:false,size:0,default_branch:'main',full_name:'TekalApp/demo',owner:account,visibility:'public',private:false,id:5,name:'demo'}
 const payload={organization:account,repository,installation:{id:11},action:'created'}
@@ -41,15 +42,7 @@ env.EVENTS.send=async()=>{throw Error()}
 assert.equal(await post(payload),503)
 env.EVENTS.send=original
 assert.equal((await worker.fetch(new Request('https://test/github'),env)).status,404)
-const {ensureVerifier}=await import('./trust.ts')
-assert.throws(()=>ensureVerifier(''))
-assert.throws(()=>ensureVerifier('untrusted'))
-await Promise.all([ensureVerifier(env.VERIFIER_PUBLIC_KEY),ensureVerifier(env.VERIFIER_PUBLIC_KEY)])
-assert.throws(()=>ensureVerifier('different'))
-const {configureVerifier}=await import('../packages/checks/index.ts')
-const other=await crypto.subtle.generateKey('Ed25519',false,['sign','verify'])
-assert.throws(()=>configureVerifier(other.publicKey))
-let fail=true,privateNow=false,autoTokens=0
+let fail=true,privateNow=false,autoTokens=0,githubFailure=0
 let created, tree=false
 globalThis.fetch=async(url,opts)=>{
  if(real && url.includes('/repos/TekalApp/demo')){
@@ -64,6 +57,7 @@ globalThis.fetch=async(url,opts)=>{
    if(path==='/contents/README.md' && opts.method==='PUT' && opts.headers.Authorization==='Bearer 22')tree=true
    return new Response(null,{status:503})
  }
+ if(githubFailure) return new Response(null,{status:githubFailure})
  if(fail) throw Error()
  if(url.includes('/memberships/'))return Response.json({role:'admin',state:'active',user:{id:55}})
  if(url.includes('/pulls?'))return Response.json(url.endsWith('page=1')?Array.from({length:25},(_,i)=>({number:i+1})):[])
@@ -96,6 +90,37 @@ async function run(body){
 }
 assert.equal(await run(jobs[0]),'retry')
 fail=false
+const savedJobs=jobs.length,savedDelays=delays.length,savedGrants=grants.length,savedCalls=calls.length,savedAutoTokens=autoTokens
+const crashLogs=[],originalWarn=console.warn
+console.warn=line=>crashLogs.push(JSON.parse(line))
+env.DB.failNextDoneUpdate()
+const crashPayload={...payload,action:'created',issue:{number:99,pull_request:{}},
+ comment:{body:'/tekal revoke',user:{type:'User',login:'owner',id:55},created_at:new Date(1000000).toISOString()}}
+const crashRaw=JSON.stringify(crashPayload),crashId='5:revoke:99:'+randomUUID()
+const crashJob={id:crashId,repo:5,raw:crashRaw,
+ proof:createHmac('sha256',env.QUEUE_SECRET).update(JSON.stringify([crashId,5,crashRaw])).digest('base64')}
+assert.equal(await run(crashJob),'retry')
+console.warn=originalWarn
+assert.equal(crashLogs.length,1)
+assert.deepEqual(crashLogs[0],{event:'tekal.jobFailed',repository:5,job:crashJob.id,stage:'complete',error:'Error'})
+assert.deepEqual(Object.keys(crashLogs[0]).sort(),['error','event','job','repository','stage'])
+const crashText=JSON.stringify(crashLogs)
+for(const secret of [env.GOV_KEY,env.AUTO_KEY,env.QUEUE_SECRET,env.WEBHOOK_SECRET]) assert(!crashText.includes(secret))
+assert(!crashText.includes('Bearer '))
+const githubLogs=[]
+console.warn=line=>githubLogs.push(JSON.parse(line))
+githubFailure=503
+assert.equal(await post(payload),202)
+const githubJob=jobs.at(-1)
+assert.equal(await run(githubJob),'retry')
+githubFailure=0
+console.warn=originalWarn
+assert.equal(githubLogs.length,1)
+assert.deepEqual(githubLogs[0],{event:'tekal.jobFailed',repository:5,job:githubJob.id,stage:'token',error:'Error',status:503})
+const githubText=JSON.stringify(githubLogs)
+for(const secret of [env.GOV_KEY,env.AUTO_KEY,env.QUEUE_SECRET,env.WEBHOOK_SECRET]) assert(!githubText.includes(secret))
+assert(!githubText.includes('Bearer '))
+jobs.length=savedJobs;delays.length=savedDelays;grants.length=savedGrants;calls.length=savedCalls;autoTokens=savedAutoTokens
 assert.equal(await run({...jobs[0],raw:"{}"}),"retry")
 assert.equal(await run({...jobs[0],repo:6}),"retry")
 assert.equal(await run({...jobs[0],proof:undefined}),"retry")
@@ -149,12 +174,12 @@ await env.DB.prepare("UPDATE repository_leases SET owner='newer' WHERE repositor
 release()
 assert.equal(await leaseFirst,'ack')
 globalThis.reconcileGate=undefined
-assert.equal(env.DB.prepare('SELECT owner FROM repository_leases WHERE repository_id=5').bind().first('owner'),'newer')
+assert.equal(await env.DB.prepare('SELECT owner FROM repository_leases WHERE repository_id=5').bind().first('owner'),'newer')
 await env.DB.prepare('DELETE FROM repository_leases WHERE repository_id=5').bind().run()
 // Expired ownership is recoverable, and release cannot delete a newer owner.
 await env.DB.prepare('INSERT INTO repository_leases VALUES(5,?,?)').bind('expired',1).run()
 assert.equal(await run(contended),'ack')
-assert.equal(env.DB.prepare('SELECT owner FROM repository_leases WHERE repository_id=5').bind().first('owner'),null)
+assert.equal(await env.DB.prepare('SELECT owner FROM repository_leases WHERE repository_id=5').bind().first('owner'),null)
 
 privateNow=true
 assert.equal(await post(payload),202)
@@ -235,5 +260,23 @@ assert.equal(await run(jobs.find(j=>j.id.includes(':pr:1:i'))),'ack')
 assert.equal(outcomes.length,7)
 assert.equal(autoTokens,4)
 assert.equal(calls.length,4)
+// Merged PR into main enqueues :sync: immediately; non-merged close does not enqueue :sync:.
+assert.equal(await post({...payload,action:'closed',pull_request:{number:12,merged:false,base:{ref:'main'}}},true,'pull_request'),202)
+assert.match(jobs.at(-1).id,/:pr:12:/)
+assert.equal(await post({...payload,action:'closed',pull_request:{number:12,merged:true,base:{ref:'main'}}},true,'pull_request'),202)
+assert.match(jobs.at(-1).id,/:sync:/)
+assert.equal(delays.at(-1),0)
+// /tekal sync enforces admin membership before acquiring lease or write tokens.
+const syncNonAdmin={...payload,action:'created',issue:{number:1},comment:{body:'/tekal sync',user:{type:'User',login:'owner',id:99}}}
+assert.equal(await post(syncNonAdmin,true,'issue_comment'),202)
+assert.equal(await run(jobs.at(-1)),'ack')
+assert.equal(autoTokens,4)
+assert.equal(calls.length,4)
+const syncAdmin={...payload,action:'created',issue:{number:1},comment:{body:'/tekal sync',user:{type:'User',login:'owner',id:55}}}
+assert.equal(await post(syncAdmin,true,'issue_comment'),202)
+assert.match(jobs.at(-1).id,/:sync-cmd:/)
+assert.equal(await run(jobs.at(-1)),'ack')
+assert.equal(autoTokens,5)
+assert.equal(calls.length,5)
 Date.now=now
 console.log('PASS')

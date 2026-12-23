@@ -13,14 +13,16 @@ export function createGitHub() {
       private: false, visibility: 'public', fork: false, archived: false,
       disabled: false, size: 0, default_branch: 'main', allow_squash_merge: false,
       allow_merge_commit: true, allow_rebase_merge: true, allow_auto_merge: true,
+      delete_branch_on_merge: false,
       security_and_analysis: {
         secret_scanning: { status: 'disabled' },
         secret_scanning_push_protection: { status: 'disabled' }
       }
     },
     main: null, baseTree: null, blobs: new Map(), trees: new Map(), commits: new Map(),
-    refs: new Map(), issues: [], milestones: [], rulesets: [], pulls: [], comments: [],
+    refs: new Map(), issues: [], milestones: [], rulesets: [], pulls: [], comments: [], issueComments: [],
     checkRuns: [], alerts: false, fixes: { enabled: false, paused: false },
+    privateVulnerabilityReporting: false,
     nextIssue: 1, nextMilestone: 1, nextRuleset: 1, nextPull: 1, nextCheck: 1
   }
   const calls = [], writes = [], grants = [], installations = [], tokens = new Map()
@@ -146,6 +148,10 @@ export function createGitHub() {
       return json(state.repository)
     }
 
+    if (path === `${root}/actions/permissions/workflow`) {
+      if (method === 'PUT') state.workflow = body
+      return json(state.workflow ?? { default_workflow_permissions: 'read', can_approve_pull_request_reviews: false })
+    }
     if (path === `${root}/vulnerability-alerts`) {
       if (method === 'GET' && !state.alerts) return json({ message: 'Vulnerability alerts are disabled.' }, 404)
       if (method === 'PUT') state.alerts = true
@@ -154,6 +160,13 @@ export function createGitHub() {
     if (path === `${root}/automated-security-fixes`) {
       if (method === 'PUT') state.fixes = { enabled: true, paused: false }
       return json(state.fixes)
+    }
+    if (path === `${root}/private-vulnerability-reporting`) {
+      if (method === 'PUT') {
+        state.privateVulnerabilityReporting = true
+        return new Response(null, { status: 204 })
+      }
+      return json({ enabled: state.privateVulnerabilityReporting })
     }
     if (path === `${root}/milestones`) {
       if (method === 'GET') return json(state.milestones)
@@ -256,7 +269,11 @@ export function createGitHub() {
       return json({ sha: treeSha, tree, truncated: false }, 201)
     }
 
-    if (path === `${root}/pulls` && method === 'GET') return json(state.pulls)
+    if (path === `${root}/pulls` && method === 'GET') {
+      const wantState = url.searchParams.get('state')
+      const rows = wantState && wantState !== 'all' ? state.pulls.filter(item => item.state === wantState) : state.pulls
+      return json(rows)
+    }
     if (path === `${root}/pulls` && method === 'POST') {
       const created = { ...body, number: state.nextPull++, state: 'open',
         head: { ref: body.head, sha: state.refs.get(body.head), repo: state.repository },
@@ -281,7 +298,13 @@ export function createGitHub() {
         patch: '+hello\n-world', changes: 2 }])
     }
     if (path === `${root}/issues/1/dependencies/blocked_by`) return json([])
-    if (path === `${root}/issues/4/comments`) return json(state.comments)
+    if (path === `${root}/issues/4/comments` && method === 'GET') return json(state.comments)
+    const issueCommentMatch = path.match(new RegExp(`^${root}/issues/(\\d+)/comments$`))
+    if (issueCommentMatch && method === 'POST') {
+      const comment = { id: state.issueComments.length + 1, issue_number: Number(issueCommentMatch[1]), ...body }
+      state.issueComments.push(comment)
+      return json(comment, 201)
+    }
     if (path === `${root}/rules/branches/main`) return json([])
     if (path === `${root}/check-runs` && method === 'POST') {
       const run = { ...body, id: state.nextCheck++, app: { id: 1 }, status: 'in_progress' }
