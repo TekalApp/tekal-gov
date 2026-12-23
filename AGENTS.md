@@ -1,4 +1,4 @@
-<!-- tekal:managed-file id="agents-entry" version="tekal-v2" checksum="905f1df312d34133" DO NOT EDIT: 本文件由 TekalApp/tekal-gov 自动同步覆盖，禁止 AI（含 /init 与文档整理）或本仓直接修改、追加或覆盖。本项目所有自定义规范请写入 PROJECT.md。 -->
+<!-- tekal:managed-file id="agents-entry" version="tekal-v2" checksum="540c0071e932de15" DO NOT EDIT: 本文件由 TekalApp/tekal-gov 自动同步覆盖，禁止 AI（含 /init 与文档整理）或本仓直接修改、追加或覆盖。本项目所有自定义规范请写入 PROJECT.md。 -->
 # 仓库治理基线与 AI 协作入口（受管只读）
 
 > **文件权限边界（必读）**
@@ -16,6 +16,7 @@
 - 仓库使用 SHA-256、main 和短期分支。正式提交使用真实身份签名并遵循 Conventional Commits；main 禁止强推和删除，正式变更经 PR Squash 合并。
 - 禁止 Claude 作为作者、提交者、共同贡献者，或出现在提交及 PR 的自动署名中；本地检查不能替代远端逐提交核验。
 - 不得伪造签名、批准、验收或部署结果，不读取、输出或提交凭据，不通过放宽检查掩盖失败。
+- 未经所有者在当前对话中针对具体仓库与 PR 编号直接发出的一次性明确授权，严禁代发 `/tekal approve` / `/tekal approve-close` 审批评论或执行合并；获当次逐单明确授权后仅可执行标准 `gh` 审批与 Squash 合并（须先确认全部必需检查通过，严禁 `--admin`、`--auto` 及间接或常驻授权）。
 - 同一验收条件连续两轮失败后停止重复修改，独立复现并按根因处理；目标或验收条件变化须所有者决定。
 - 新提交使旧验收和批准失效。无法取得适用证据时标记未验证并暂停自动合并。
 - 仓库扩展只能加严核心规则，写入 `PROJECT.md` 并通过本仓 PR 维护；例外须记录范围、原因、补偿、批准和到期恢复方式。

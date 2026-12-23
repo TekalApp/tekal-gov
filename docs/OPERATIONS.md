@@ -87,7 +87,7 @@ gh api -X PUT /repos/TekalApp/<repo>/actions/permissions/workflow \
   gh pr comment <pr号> -R TekalApp/<repo> --body "/tekal revoke"
   ```
 
-检查通过后由所有者手动 **Squash merge**；所有风险等级保持 `autoMerge: false`。
+检查通过后由所有者手动 **Squash merge**；所有风险等级保持 `autoMerge: false`。所有者在当前对话中针对具体仓库与 PR 编号直接发出一次性明确授权后，可由 AI 代理代执行上述标准 `gh pr comment` 审批评论与 `gh pr merge --squash --delete-branch`（合并前须确认全部必需检查通过，严禁 `--admin`、`--auto` 及任何间接或常驻授权）。
 
 ## 一次性全局 Git 签名配置（换机一次）
 
