@@ -55,11 +55,12 @@ const criticalCounts = github => ({
   issue: count(github, 'POST', '/repos/TekalApp/demo/issues'),
   root: count(github, 'PUT', '/repos/TekalApp/demo/contents/README.md'),
   ruleset: count(github, 'POST', '/repos/TekalApp/demo/rulesets'),
-  pr: count(github, 'POST', '/repos/TekalApp/demo/pulls')
+  pr: count(github, 'POST', '/repos/TekalApp/demo/pulls'),
+  merge: count(github, 'PUT', '/repos/TekalApp/demo/pulls/1/merge')
 })
-const onboarding = { milestone: 1, issue: 1, root: 1, ruleset: 1, pr: 1 }
+const onboarding = { milestone: 1, issue: 1, root: 1, ruleset: 2, pr: 1, merge: 1 }
 
-test('signed webhook → real Queue → D1 → reconcile; merge onboarding PR auto-activates checks and closes issue', async t => {
+test('signed webhook → real Queue → D1 → reconcile auto-merges empty-repo onboarding PR, activates checks, and closes issue', async t => {
   const h = harness(t)
   assert.equal((await h.post(repositoryPayload(h.github))).status, 202)
   assert.equal(h.delays[0], 0)
@@ -71,11 +72,26 @@ test('signed webhook → real Queue → D1 → reconcile; merge onboarding PR au
   assert.equal(h.github.state.repository.delete_branch_on_merge, true)
   assert.equal(h.github.state.privateVulnerabilityReporting, true)
   assert.deepEqual(criticalCounts(h.github), onboarding)
-  assert.equal(h.github.state.rulesets.length, 1)
+  assert.equal(h.github.state.rulesets.length, 2)
   assert.equal(h.github.state.rulesets[0].name, 'Tekal main baseline')
-  assert.equal(h.github.state.issues[0].state, 'open')
+  const checksRuleset = h.github.state.rulesets.find(r => r.name === 'Tekal governance required checks')
+  assert.ok(checksRuleset)
+  assert.equal(checksRuleset.rules[0].parameters.required_status_checks[0].context, 'tekal/governance')
+  assert.equal(checksRuleset.rules[0].parameters.required_status_checks[0].integration_id, 1)
+  assert.equal(h.github.state.issues[0].state, 'closed')
+  assert.equal(h.github.state.issues[0].state_reason, 'completed')
+  assert.equal(h.github.state.milestones[0].state, 'closed')
+  const checkedItems = (h.github.state.issues[0].body.match(/^- \[x\] /gm) ?? []).length
+  assert.equal(checkedItems, 6)
+  assert.match(h.github.state.issues[0].body, /已自动 Squash 合并/)
+  assert.equal(h.github.state.issueComments.length, 1)
+  assert.equal(h.github.state.issueComments[0].issue_number, h.github.state.issues[0].number)
+  assert.match(h.github.state.issueComments[0].body, /<!-- tekal-governance:completed:v1 -->/)
+  assert.match(h.github.state.issueComments[0].body, /已完成工作清单/)
+  assert.match(h.github.state.issueComments[0].body, /Tekal governance required checks/)
+  assert.match(h.github.state.issueComments[0].body, /已同步自动关闭/)
   assert.deepEqual(h.db.rows('deliveries').map(row => row.state), ['done'])
-  const contentWrites = h.github.writes.filter(call => /\/contents\/|\/git\//.test(call.path))
+  const contentWrites = h.github.writes.filter(call => /\/contents\/|\/git\/|\/pulls\/\d+\/merge$/.test(call.path))
   assert.ok(contentWrites.length > 0)
   assert.ok(contentWrites.every(call => call.role === 'AUTO'))
   assert.ok(h.github.installations.length > 0)
@@ -87,20 +103,9 @@ test('signed webhook → real Queue → D1 → reconcile; merge onboarding PR au
   assert.equal(h.github.calls.length, before)
   assert.deepEqual(criticalCounts(h.github), onboarding)
 
-  // Simulate Squash merging the onboarding PR into main.
+  // Follow-up pull_request closed/merged webhook (:sync:) is also idempotent with zero duplicate writes.
   const pr = h.github.state.pulls[0]
-  const prCommit = h.github.state.commits.get(pr.head.sha)
-  const mergedSha = 'f'.repeat(64)
-  h.github.state.commits.set(mergedSha, {
-    sha: mergedSha, tree: prCommit.tree, parents: [{ sha: pr.base.sha }],
-    message: 'chore(governance): 接入 demo (#1)', verification: { verified: true }
-  })
-  h.github.state.main = mergedSha
-  h.github.state.refs.set('main', mergedSha)
-  h.github.state.baseTree = prCommit.tree.sha
-  pr.state = 'closed'
-  pr.merged = true
-
+  const writesBeforeSync = h.github.writes.length
   assert.equal((await h.post({
     ...repositoryPayload(h.github, 'closed'),
     pull_request: { number: pr.number, merged: true, base: { ref: 'main' } }
@@ -108,23 +113,10 @@ test('signed webhook → real Queue → D1 → reconcile; merge onboarding PR au
   assert.match(h.jobs.at(-1).id, /^5:sync:/)
   assert.equal(h.delays.at(-1), 0)
   assert.equal(await h.consume(), 'ack')
-
+  assert.deepEqual(criticalCounts(h.github), onboarding)
   assert.equal(h.github.state.rulesets.length, 2)
-  const checksRuleset = h.github.state.rulesets.find(r => r.name === 'Tekal governance required checks')
-  assert.ok(checksRuleset)
-  assert.equal(checksRuleset.rules[0].parameters.required_status_checks[0].context, 'tekal/governance')
-  assert.equal(checksRuleset.rules[0].parameters.required_status_checks[0].integration_id, 1)
-  assert.equal(h.github.state.issues[0].state, 'closed')
-  assert.equal(h.github.state.issues[0].state_reason, 'completed')
-  assert.equal(h.github.state.milestones[0].state, 'closed')
-  const checkedItems = (h.github.state.issues[0].body.match(/^- \[x\] /gm) ?? []).length
-  assert.equal(checkedItems, 6)
   assert.equal(h.github.state.issueComments.length, 1)
-  assert.equal(h.github.state.issueComments[0].issue_number, h.github.state.issues[0].number)
-  assert.match(h.github.state.issueComments[0].body, /<!-- tekal-governance:completed:v1 -->/)
-  assert.match(h.github.state.issueComments[0].body, /已完成工作清单/)
-  assert.match(h.github.state.issueComments[0].body, /Tekal governance required checks/)
-  assert.match(h.github.state.issueComments[0].body, /已同步自动关闭/)
+  assert.equal(h.github.writes.slice(writesBeforeSync).filter(w => !w.path.endsWith('/access_tokens')).length, 0)
 })
 
 test('admin /tekal sync issue comment triggers reconcile', async t => {

@@ -304,6 +304,32 @@ export function createGitHub() {
       state.pulls.push(created)
       return json(created, 201)
     }
+    const pullMergeMatch = path.match(new RegExp(`^${root}/pulls/(\\d+)/merge$`))
+    if (pullMergeMatch && method === 'PUT') {
+      const number = Number(pullMergeMatch[1])
+      const found = state.pulls.find(item => item.number === number)
+      if (!found || found.state !== 'open') return json({ message: 'Pull Request is not open' }, 405)
+      if (body?.merge_method !== 'squash' || body?.sha !== found.head.sha) {
+        return json({ message: 'Head branch was modified or merge method invalid' }, 409)
+      }
+      const prCommit = state.commits.get(found.head.sha)
+      if (!prCommit) return json({ message: 'Commit missing' }, 500)
+      const mergedSha = sha(JSON.stringify(['squash-merge', found.number, found.head.sha, prCommit.tree.sha]))
+      state.commits.set(mergedSha, {
+        sha: mergedSha,
+        tree: prCommit.tree,
+        parents: [{ sha: found.base.sha }],
+        message: body.commit_title ?? found.title,
+        verification: { verified: state.mergeVerified !== false }
+      })
+      state.main = mergedSha
+      state.refs.set('main', mergedSha)
+      state.baseTree = prCommit.tree.sha
+      found.state = 'closed'
+      found.merged = true
+      if (state.repository.delete_branch_on_merge) state.refs.delete(found.head.ref)
+      return json({ sha: mergedSha, merged: true }, 200)
+    }
     const pullMatch = path.match(new RegExp(`^${root}/pulls/(\\d+)$`))
     if (pullMatch && method === 'GET') {
       const number = Number(pullMatch[1])

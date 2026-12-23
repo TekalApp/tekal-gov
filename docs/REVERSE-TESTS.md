@@ -18,5 +18,6 @@
 | 19.3 | 受管文件保留 `PROJECT.md`、拒绝篡改与未知版本、迁移跨仓模板名并安全清理旧核心规则文件 | `packages/core/reverse-matrix.test.ts` | `#19 mergeManagedFile preserves PROJECT.md, rejects tampered or unknown versions, migrates template names, and safely retires legacy core file` |
 | 18.6 | 存量 `tekal-v1` 仓含自定义扩展 `docs/GOVERNANCE-CORE.md` 时在任何写入前冲突中止 | `tests/integration/reverse-matrix.test.mjs` | `#18 reconcile aborts before writes when retired docs/GOVERNANCE-CORE.md is customized` |
 | 18.7 | 接入单已关闭仓内存在外部伪造的升级 Task 标记时在任何写入前中止 | `tests/integration/reverse-matrix.test.mjs` | `#18 reconcile rejects forged upgrade issue marker before any writes when onboarding issue is closed` |
+| 18.8 | 非空仓、共享仓、已关闭接入单升级 PR 或自动合并提交未通过签名回读时禁止自动合并或激活必需检查 | `tests/integration/reverse-matrix.test.mjs` | `#18 reconcile never auto-merges onboarding PR for non-empty repo, shared repo, closed-issue upgrade PR, or unverified merge readback` |
 | 23.1 | 生成器不包含 Issue/PR 模板，reconcile 原样保留消费仓覆盖 | `packages/core/reverse-matrix.test.ts` | `#23 files(repo) excludes issue and PR templates, and reconcile preserves consumer overrides verbatim` |
 | 23.2 | 消费仓模板不能放宽主引用或 Issue 类型强制 | `packages/core/reverse-matrix.test.ts` | `#23 consumer template overrides cannot relax primary reference or issue type enforcement` |
