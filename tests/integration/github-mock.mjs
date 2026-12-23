@@ -277,7 +277,10 @@ export function createGitHub() {
     }
     if (path === `${root}/git/trees` && method === 'POST') {
       const entries = new Map((state.trees.get(body.base_tree) ?? []).map(item => [item.path, { ...item }]))
-      for (const item of body.tree) entries.set(item.path, item)
+      for (const item of body.tree) {
+        if (item.sha === null) entries.delete(item.path)
+        else entries.set(item.path, item)
+      }
       const tree = [...entries.values()]
       const treeSha = sha(JSON.stringify(tree))
       state.trees.set(treeSha, tree)

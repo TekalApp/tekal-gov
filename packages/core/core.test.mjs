@@ -5,7 +5,7 @@ import {Worker} from 'node:worker_threads'
 
 registerHooks({resolve(specifier, context, next) {
   if (context.parentURL?.endsWith('/packages/core/index.ts') && specifier === './files.ts') {
-    return {shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent('export const files=repo=>globalThis.__coreFiles(repo); export const mergeManagedFile=(...args)=>globalThis.__coreMerge(...args)')}
+    return {shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent('export const RETIRED_MANAGED_PATHS=(globalThis.__coreRetiredPaths??=[]); export const files=repo=>globalThis.__coreFiles(repo); export const mergeManagedFile=(...args)=>globalThis.__coreMerge(...args)')}
   }
   if (context.parentURL?.endsWith('/packages/core/index.ts') && specifier === '../checks/index.ts') {
     return {shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent('export const check=(...args)=>globalThis.__coreCheck(...args)')}
@@ -67,6 +67,8 @@ function harness(options = {}) {
   }
   const calls = []
   globalThis.__coreFiles = () => options.files || {'AGENTS.md': '治理入口\n'}
+  globalThis.__coreRetiredPaths ??= []
+  globalThis.__coreRetiredPaths.splice(0, globalThis.__coreRetiredPaths.length, ...(options.retired || []))
   globalThis.__coreMerge = options.merge || ((repo, path, content) => ({
     status: content === '治理入口\n' ? 'unchanged' : 'update', content: '治理入口\n'
   }))
@@ -433,6 +435,40 @@ test('受管文件合并保留扩展与执行位，冲突停止后续写入', as
   await assert.rejects(execute(), /冲突.*用户修改受管块/)
   assert(!conflict.calls.some(call => call.method === 'POST' && call.path === ROOT + '/git/blobs'))
   assert(!conflict.calls.some(call => call.method !== 'GET' && call.path !== ROOT + '/issues/2'))
+})
+
+test('退役受管文件自动以 sha:null 删除，冲突在任何写入前中止', async t => {
+  const retiredPath = 'docs/GOVERNANCE-CORE.md'
+  const h = harness({issue: issue(), rulesets: [{...rulesetBody(), id: 7}],
+    retired: [retiredPath],
+    state: {tree: [
+      {path: 'AGENTS.md', mode: '100644', type: 'blob', sha: OLD_BLOB},
+      {path: retiredPath, mode: '100644', type: 'blob', sha: OLD_BLOB}
+    ]},
+    merge: (repo, path) => path === retiredPath
+      ? {status: 'delete'}
+      : {status: 'unchanged'}})
+  const mock = t.mock.method(globalThis, 'fetch', h.fetchMock)
+  const result = await execute()
+  assert.deepEqual(result.managedFiles, [retiredPath])
+  assert(result.drift.includes(`managed-file:${retiredPath}`))
+  assert.equal(h.calls.filter(call => call.path === ROOT + '/git/blobs' && call.method === 'POST').length, 0)
+  const tree = h.calls.find(call => call.path === ROOT + '/git/trees' && call.method === 'POST')
+  assert.deepEqual(tree.body.tree, [{path: retiredPath, mode: '100644', type: 'blob', sha: null}])
+  mock.mock.restore()
+
+  const conflict = harness({issue: issue(), rulesets: [{...rulesetBody(), id: 7}],
+    retired: [retiredPath],
+    state: {tree: [
+      {path: 'AGENTS.md', mode: '100644', type: 'blob', sha: OLD_BLOB},
+      {path: retiredPath, mode: '100644', type: 'blob', sha: OLD_BLOB}
+    ]},
+    merge: (repo, path) => path === retiredPath
+      ? {status: 'conflict', reason: 'legacy-managed-file-customized'}
+      : {status: 'update', content: '治理入口\n新内容\n'}})
+  t.mock.method(globalThis, 'fetch', conflict.fetchMock)
+  await assert.rejects(execute(), /受管文件冲突：docs\/GOVERNANCE-CORE\.md（legacy-managed-file-customized）/)
+  assert(!conflict.calls.some(call => call.method === 'POST' && /^\/repos\/TekalApp\/demo\/(?:git\/|pulls|rulesets)/.test(call.path)))
 })
 
 test('evaluateRulesets 仅接受完整严格基线，无 App 时拒绝检查规则', () => {

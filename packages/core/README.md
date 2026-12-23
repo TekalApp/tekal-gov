@@ -11,7 +11,13 @@ Node.js 24 原生 TypeScript，无新增运行时依赖。
 
 ## 受管文件
 
-`files.ts` 导出 `SPEC_RELEASE`，当前固定为 `v0.1.0` / `f2a034d5ed764cb80dc92aca5e4ce1d96f2b285e52124d490572f6fa8ca6204e`，核心规则模板同步写入该标签与完整提交 SHA。`.claude/settings.json` 使用 `attribution.commit: ""`、`attribution.pr: ""` 和 `attribution.sessionUrl: false`，关闭提交署名、PR 署名和会话链接；不使用旧版本不识别的 `attribution: false`。
+`files.ts` 导出 `SPEC_RELEASE`（当前固定为 `v0.1.0` / `f2a034d5ed764cb80dc92aca5e4ce1d96f2b285e52124d490572f6fa8ca6204e`）与 `RETIRED_MANAGED_PATHS`（当前含 `docs/GOVERNANCE-CORE.md`），生成 6 个受管文件：
+
+- `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`：使用首行自校验标记（`tekal:managed-file`，版本 `tekal-v2`）的整文件受管 Markdown。`AGENTS.md` 整合离线核心治理规则并声明权限边界；`CLAUDE.md` 与 `GEMINI.md` 仅作为 `@` 桥接入口引入 `AGENTS.md` 与 `PROJECT.md`。纯旧版 `tekal-v1` 模板可自动无痛升级；自定义、篡改、未知标记或未知版本报冲突且不覆盖。
+- `PROJECT.md`：项目自定义指南；仅缺失时创建初始模板，存在后永不覆盖、永不冲突。
+- `.claude/settings.json`：使用 `attribution.commit: ""`、`attribution.pr: ""` 和 `attribution.sessionUrl: false`，关闭提交署名、PR 署名和会话链接；不使用旧版本不识别的 `attribution: false`。
+- `.gitignore`：仅在缺失时追加 `/staging/*` 与 `!/staging/README.md`。
+- 退役路径清理：`prepareTree` 在写入任何 blob 之前检查 `RETIRED_MANAGED_PATHS`。若目标仓中的 `docs/GOVERNANCE-CORE.md` 完全匹配旧版 `tekal-v1` 模板，则在同一次受管同步 PR 中以 `sha: null` 自动删除；否则报 `legacy-managed-file-customized` 冲突并中止。
 
 ## 规则集评估
 

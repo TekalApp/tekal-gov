@@ -1,4 +1,4 @@
-import {files, mergeManagedFile} from './files.ts'
+import {files, mergeManagedFile, RETIRED_MANAGED_PATHS} from './files.ts'
 import {check,type RevocationStore} from '../checks/index.ts'
 import {appliesToMain, CHECKS_NAME, desiredChecksRuleset, desiredRuleset, evaluateRulesets, REPO_CHECKS_NAME, RULESET_NAME} from './policy.ts'
 
@@ -492,6 +492,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       existing.set(entry.path, entry)
     }
     const pending:{path:string, mode:string, content:string}[] = []
+    const deletions:{path:string, mode:string}[] = []
     for (const [path, desiredContent] of managedEntries) {
       let content = desiredContent
       const previous = existing.get(path)
@@ -514,11 +515,31 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       }
       pending.push({path, mode, content})
     }
+    for (const path of RETIRED_MANAGED_PATHS) {
+      requireValue(safePath(path), '退役受管路径无效')
+      if (Object.hasOwn(managed, path)) continue
+      const previous = existing.get(path)
+      if (!previous) continue
+      requireValue(previous.type === 'blob' && ['100644', '100755'].includes(previous.mode), '受管路径不是普通文件')
+      requireValue(sha256(previous.sha), '基础 Blob 不是 SHA-256')
+      const blob = await api(`${root}/git/blobs/${previous.sha}`, automationToken)
+      requireValue(blob?.sha === previous.sha && typeof blob.content === 'string', '基础 Blob 读取失败')
+      let current:string
+      try { current = new TextDecoder('utf-8', {fatal: true, ignoreBOM: false}).decode(Uint8Array.from(atob(blob.content.replace(/\s/g, '')), c => c.charCodeAt(0))) }
+      catch { throw Error('基础 Blob 不是有效 UTF-8') }
+      const merged = mergeManagedFile(repo, path, current)
+      requireValue(merged && ['unchanged', 'delete', 'conflict'].includes(merged.status), '退役受管文件处理结果无效')
+      if (merged.status === 'conflict') throw Error(`受管文件冲突：${path}${merged.reason ? '（' + merged.reason + '）' : ''}`)
+      if (merged.status === 'delete') deletions.push({path, mode: previous.mode})
+    }
     const changed:any[] = []
     for (const item of pending) {
       const blob = await api(`${root}/git/blobs`, automationToken, 'POST', {content: base64(item.content), encoding: 'base64'})
       requireValue(sha256(blob?.sha), 'Blob 算法不是 SHA-256')
       changed.push({path: item.path, mode: item.mode, type: 'blob', sha: blob.sha})
+    }
+    for (const item of deletions) {
+      changed.push({path: item.path, mode: item.mode, type: 'blob', sha: null})
     }
     if (!changed.length) return {treeSha: baseTree, changed}
     const tree = await api(`${root}/git/trees`, automationToken, 'POST', {base_tree: baseTree, tree: changed})

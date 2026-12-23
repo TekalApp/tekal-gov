@@ -14,6 +14,7 @@
 | 18.5 | 主提交未签名或规则集漂移时禁止自动激活必需检查 | `tests/integration/reverse-matrix.test.mjs` | `#18 reconcile never auto-activates required checks when main commit is unverified or ruleset drifted` |
 | 19.1 | `tekal-v4` 绑定摘要拒绝旧版、降级、未知未来版本及混淆 `Refs`/`Closes` | `packages/core/reverse-matrix.test.ts` | `#19 tekal-v4 binding digest rejects old, downgraded, and unknown future governance versions` |
 | 19.2 | `Refs` 接受 `approve`，`Closes` 拒绝 `approve` 且仅接受 `approve-close` | `packages/core/reverse-matrix.test.ts` | `#19 tekal-v4 check allows Refs with approve, rejects Closes with approve, and allows Closes with approve-close` |
-| 19.3 | 受管文件保留合法扩展、拒绝未知版本并迁移跨仓模板名 | `packages/core/reverse-matrix.test.ts` | `#19 mergeManagedFile preserves extensions on tekal-v1, rejects unknown versions, and migrates cross-repo template names` |
+| 19.3 | 受管文件保留 `PROJECT.md`、拒绝篡改与未知版本、迁移跨仓模板名并安全清理旧核心规则文件 | `packages/core/reverse-matrix.test.ts` | `#19 mergeManagedFile preserves PROJECT.md, rejects tampered or unknown versions, migrates template names, and safely retires legacy core file` |
+| 18.6 | 存量 `tekal-v1` 仓含自定义扩展 `docs/GOVERNANCE-CORE.md` 时在任何写入前冲突中止 | `tests/integration/reverse-matrix.test.mjs` | `#18 reconcile aborts before writes when retired docs/GOVERNANCE-CORE.md is customized` |
 | 23.1 | 生成器不包含 Issue/PR 模板，reconcile 原样保留消费仓覆盖 | `packages/core/reverse-matrix.test.ts` | `#23 files(repo) excludes issue and PR templates, and reconcile preserves consumer overrides verbatim` |
 | 23.2 | 消费仓模板不能放宽主引用或 Issue 类型强制 | `packages/core/reverse-matrix.test.ts` | `#23 consumer template overrides cannot relax primary reference or issue type enforcement` |
