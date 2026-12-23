@@ -95,6 +95,7 @@ export function createGitHub() {
       performed_via_github_app: { id: 1, slug: 'tekal-governance' },
       milestone: { number: 1, title: 'M0 组织治理搭建与新仓自动接入' } }
     state.issues.push(item)
+    state.nextIssue = Math.max(state.nextIssue, 2)
     state.milestones.push({ number: 1, title: item.milestone.title, state: 'open' })
     return item
   }
@@ -193,8 +194,9 @@ export function createGitHub() {
       return json(rows)
     }
     if (path === `${root}/issues` && method === 'POST') {
-      const role = tokens.get((init.headers?.Authorization ?? '').replace('Bearer ', ''))
-      const appMeta = role === 'GOV'
+      const authHeader = init.headers?.Authorization ?? ''
+      const role = tokens.get(authHeader.replace('Bearer ', ''))
+      const appMeta = role === 'GOV' || authHeader.startsWith('Bearer ghs_gov_')
         ? { user: { id: 101, login: 'tekal-governance[bot]', type: 'Bot' }, performed_via_github_app: { id: 1, slug: 'tekal-governance' } }
         : { user: { id: 55, login: 'owner', type: 'User' }, performed_via_github_app: null }
       const created = { ...body, id: state.nextIssue, number: state.nextIssue++, state: 'open',
@@ -293,7 +295,9 @@ export function createGitHub() {
       return json(rows)
     }
     if (path === `${root}/pulls` && method === 'POST') {
-      const created = { ...body, number: state.nextPull++, state: 'open',
+      const created = { ...body, number: state.nextPull++, state: 'open', draft: body.draft ?? false,
+        commits: 1, changed_files: 1, user: { id: 102, login: 'tekal-automation[bot]', type: 'Bot' },
+        author_association: 'MEMBER',
         head: { ref: body.head, sha: state.refs.get(body.head), repo: state.repository },
         base: { ref: body.base, sha: state.refs.get(body.base), repo: state.repository },
         html_url: `https://example.test/pull/${state.nextPull - 1}` }
@@ -306,17 +310,39 @@ export function createGitHub() {
       const found = state.pulls.find(item => item.number === number) ?? (number === 4 || pullOverrides.has(number) ? pull(number) : undefined)
       return found ? json(found) : missing()
     }
-    if (path === `${root}/pulls/4/commits`) {
+    const pullCommitsMatch = path.match(new RegExp(`^${root}/pulls/(\\d+)/commits$`))
+    if (pullCommitsMatch) {
       const author = { name: 'Owner', email: 'owner@example.test' }
-      return json([{ sha: 'a'.repeat(64), commit: { author, committer: author,
-        message: 'docs: 更新说明', verification: { verified: true } } }])
+      const prNum = Number(pullCommitsMatch[1])
+      const foundPull = state.pulls.find(item => item.number === prNum)
+      if (foundPull) {
+        const commitObj = state.commits.get(foundPull.head.sha)
+        if (commitObj) return json([{ sha: commitObj.sha, commit: { author, committer: author,
+          message: commitObj.message, verification: commitObj.verification } }])
+      }
+      if (prNum === 4) {
+        return json([{ sha: 'a'.repeat(64), commit: { author, committer: author,
+          message: 'docs: 更新说明', verification: { verified: true } } }])
+      }
+      return missing()
     }
-    if (path === `${root}/pulls/4/files`) {
-      return json([{ filename: 'docs/notes/update.txt', status: 'modified',
-        patch: '+hello\n-world', changes: 2 }])
+    const pullFilesMatch = path.match(new RegExp(`^${root}/pulls/(\\d+)/files$`))
+    if (pullFilesMatch) {
+      const prNum = Number(pullFilesMatch[1])
+      const foundPull = state.pulls.find(item => item.number === prNum)
+      if (foundPull) {
+        return json([{ filename: 'AGENTS.md', status: 'modified', patch: '+ok', changes: 1 }])
+      }
+      if (prNum === 4) {
+        return json([{ filename: 'docs/notes/update.txt', status: 'modified',
+          patch: '+hello\n-world', changes: 2 }])
+      }
+      return missing()
     }
-    if (path === `${root}/issues/1/dependencies/blocked_by`) return json([])
-    if (path === `${root}/issues/4/comments` && method === 'GET') return json(state.comments)
+    const depsMatch = path.match(new RegExp(`^${root}/issues/(\\d+)/dependencies/blocked_by$`))
+    if (depsMatch) return json([])
+    const prCommentsMatch = path.match(new RegExp(`^${root}/issues/(\\d+)/comments$`))
+    if (prCommentsMatch && method === 'GET') return json(state.comments)
     const issueCommentMatch = path.match(new RegExp(`^${root}/issues/(\\d+)/comments$`))
     if (issueCommentMatch && method === 'POST') {
       const comment = { id: state.issueComments.length + 1, issue_number: Number(issueCommentMatch[1]), ...body }

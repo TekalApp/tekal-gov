@@ -507,3 +507,66 @@ test('#18 reconcile aborts before writes when retired docs/GOVERNANCE-CORE.md is
   assert.deepEqual(forbidden, [])
   assert.deepEqual(github.state.rulesets, [baselineSnapshot])
 })
+
+test('closed onboarding repo creates open upgrade Task that passes tekal/governance and auto-closes after merge', async t => {
+  const github = createGitHub()
+  installFetchGuard(github.handle)
+  t.after(() => installFetchGuard(noNetwork))
+
+  seedInitializedRepo(github, { 'README.md': '# demo\n', ...legacyV1Fixture('TekalApp/demo') })
+  github.state.issues[0].state = 'closed'
+  const options = { governanceAppId: 1, governanceBotId: 101 }
+
+  const first = await reconcile('demo', 'ghs_gov_upg', 'ghs_auto_upg', { action: 'upgrade' }, options)
+  assert.equal(first.status, 'needs-review')
+  assert.equal(first.issue, 2)
+  assert.equal(first.issueCreated, true)
+  assert.equal(github.state.issues[0].state, 'closed')
+  assert.equal(github.state.issues[1].state, 'open')
+  assert.equal(github.state.issues[1].type.name, 'Task')
+  assert.equal(github.state.pulls[0].title, 'chore(governance): 同步 demo 受管文件')
+  assert.match(github.state.pulls[0].body, /^Refs #2$/m)
+
+  // Real check() must accept Refs #2 and pass after owner approval.
+  const pr = github.state.pulls[0]
+  const now = 1800000000
+  t.mock.method(Date, 'now', () => now * 1000)
+  const { check } = await import(pathToFileURL(`${root}/packages/checks/index.ts`).href)
+  const { approveCommand } = await createValidCommands('demo', pr.number)
+  github.addComment(approveCommand, now - 10, ownerUser)
+  const checkResult = await check('demo', 'ghs_gov_upg', '', pr.number, {}, async () => 0)
+  assert.equal(checkResult.passed, true, checkResult.reason)
+
+  // Simulate merging upgrade PR onto main.
+  const prCommit = github.state.commits.get(pr.head.sha)
+  pr.state = 'closed'
+  github.state.main = pr.head.sha
+  github.state.refs.set('main', pr.head.sha)
+  github.state.baseTree = prCommit.tree.sha
+
+  const second = await reconcile('demo', 'ghs_gov_upg', 'ghs_auto_upg', { action: 'upgrade' }, options)
+  assert.equal(second.status, 'active')
+  assert.equal(second.pullRequest, null)
+  assert.equal(github.state.issues[1].state, 'closed')
+  assert.ok(github.state.issueComments.some(c => c.issue_number === 2 && c.body.includes('tekal-governance:upgrade-completed:v1')))
+})
+
+test('#18 reconcile rejects forged upgrade issue marker before any writes when onboarding issue is closed', async t => {
+  const github = createGitHub()
+  installFetchGuard(github.handle)
+  t.after(() => installFetchGuard(noNetwork))
+
+  seedInitializedRepo(github, { 'README.md': '# demo\n', ...legacyV1Fixture('TekalApp/demo') })
+  github.state.issues[0].state = 'closed'
+  github.state.issues.push({
+    id: 2, number: 2, state: 'open', title: '伪造升级',
+    body: '<!-- tekal-governance:upgrade:v1 -->\n伪造标记',
+    type: { name: 'Task' }, user: externalUser, performed_via_github_app: null
+  })
+
+  await assert.rejects(
+    reconcile('demo', 'ghs_gov_fg', 'ghs_auto_fg', { action: 'upgrade' }, { governanceAppId: 1, governanceBotId: 101 }),
+    /治理升级 Issue 标记来源不可信/
+  )
+  assert.deepEqual(github.writes, [])
+})

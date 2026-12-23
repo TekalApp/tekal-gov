@@ -7,6 +7,8 @@ export {evaluateRulesets} from './policy.ts'
 const ORG = 'TekalApp'
 const API = 'https://api.github.com'
 const ISSUE_MARKER = '<!-- tekal-governance:onboarding:v1 -->'
+const UPGRADE_ISSUE_MARKER = '<!-- tekal-governance:upgrade:v1 -->'
+const UPGRADE_COMPLETED_MARKER = '<!-- tekal-governance:upgrade-completed:v1 -->'
 const PR_MARKER = '<!-- tekal-governance:pull-request:v1 -->'
 const CHECKLIST_START = '<!-- tekal-governance:checklist -->'
 const CHECKLIST_END = '<!-- /tekal-governance:checklist -->'
@@ -269,21 +271,48 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
   }
   const issues = shared ? [] : (await all(`${root}/issues?state=all`)).filter((item:any) =>
     !item.pull_request && (item.state === 'open' || item.state === 'closed')) as Issue[]
+  function verifyTrustedIssue(match:Issue, label:string) {
+    requireValue(match.user?.type === 'Bot' && Number.isSafeInteger(match.user?.id) && match.user.id > 0 &&
+      typeof match.user?.login === 'string' && match.user.login.endsWith('[bot]'), `${label} 标记来源不可信`)
+    if (match.performed_via_github_app != null) {
+      requireValue(options.governanceAppId !== undefined, `缺少可信治理 App ID，无法核实${label}来源`)
+      requireValue(match.performed_via_github_app.id === options.governanceAppId &&
+        (options.governanceBotId === undefined || match.user.id === options.governanceBotId), `${label} 标记来源不可信`)
+    } else {
+      requireValue(options.governanceBotId !== undefined, `缺少可信治理 Bot ID，无法核实${label}来源`)
+      requireValue(match.user.id === options.governanceBotId, `${label} 标记来源不可信`)
+    }
+  }
   const matches = issues.filter(item => typeof item.body === 'string' && item.body.includes(ISSUE_MARKER))
   requireValue(matches.length <= 1, '存在重复接入 Issue')
   if (!shared && matches.length > 0) {
-    for (const match of matches) {
-      requireValue(match.user?.type === 'Bot' && Number.isSafeInteger(match.user?.id) && match.user.id > 0 &&
-        typeof match.user?.login === 'string' && match.user.login.endsWith('[bot]'), '接入 Issue 标记来源不可信')
-      if (match.performed_via_github_app != null) {
-        requireValue(options.governanceAppId !== undefined, '缺少可信治理 App ID，无法核实接入 Issue 来源')
-        requireValue(match.performed_via_github_app.id === options.governanceAppId &&
-          (options.governanceBotId === undefined || match.user.id === options.governanceBotId), '接入 Issue 标记来源不可信')
-      } else {
-        requireValue(options.governanceBotId !== undefined, '缺少可信治理 Bot ID，无法核实接入 Issue 来源')
-        requireValue(match.user.id === options.governanceBotId, '接入 Issue 标记来源不可信')
-      }
-    }
+    for (const match of matches) verifyTrustedIssue(match, '接入 Issue')
+  }
+  let cachedUpgradeIssue:Issue | null | undefined
+  async function findOpenUpgradeIssue():Promise<Issue | null> {
+    if (cachedUpgradeIssue !== undefined) return cachedUpgradeIssue
+    const candidates = (shared
+      ? (await all(`${root}/issues?state=open`)).filter((item:any) => !item.pull_request && item.state === 'open') as Issue[]
+      : issues.filter(item => item.state === 'open'))
+      .filter(item => typeof item.body === 'string' && item.body.includes(UPGRADE_ISSUE_MARKER))
+    requireValue(candidates.length <= 1, '存在重复治理升级 Issue')
+    if (candidates.length > 0) verifyTrustedIssue(candidates[0], '治理升级 Issue')
+    cachedUpgradeIssue = candidates[0] ?? null
+    return cachedUpgradeIssue
+  }
+  async function ensureOpenUpgradeIssue():Promise<Issue> {
+    const existingUpgrade = await findOpenUpgradeIssue()
+    if (existingUpgrade) return existingUpgrade
+    const body = `${UPGRADE_ISSUE_MARKER}\n# 治理受管文件升级：${repo}\n\n` +
+      '本 Issue 由 Tekal governance 自动维护，用于追踪已接入仓库的受管文件升级 PR。合并且无受管文件漂移后自动关闭。\n'
+    const created = await api(`${root}/issues`, governanceToken, 'POST', {
+      title: '治理受管文件升级：' + repo, body, type: 'Task'
+    }) as Issue
+    requireValue(Number.isSafeInteger(created?.number) && created.number > 0 && created.state === 'open', '治理升级 Issue 无效')
+    cachedUpgradeIssue = created
+    report.issue = created.number
+    report.issueCreated = true
+    return created
   }
   let issue:Issue = shared ? await readShared('/repos/TekalApp/tekal-gov/issues/1') : matches[0]
   if (shared) requireValue(issue?.number === 1 && !issue.pull_request, '无法确认组织初始化 Issue')
@@ -327,6 +356,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
   return report
 
   async function continueReconcile() {
+    if (issue.state !== 'open') await findOpenUpgradeIssue()
     const base = await reconcileRepository()
     mainVerified = true
     const tree = await prepareTree(base.treeSha)
@@ -337,6 +367,20 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     report.managedFiles = tree.changed.length ? tree.changed.map(entry => entry.path) : []
     for (const path of tree.changed.map(entry => entry.path)) addDrift(report, `managed-file:${path}`)
     await reconcilePull(base.sha, tree.treeSha, tree.changed.length > 0)
+    if (issue.state !== 'open' && tree.changed.length === 0 && report.pullRequest === null &&
+      !report.drift.some(item => item.startsWith('managed-file:'))) {
+      const openUpgrade = await findOpenUpgradeIssue()
+      if (openUpgrade) {
+        const closed = await api(`${root}/issues/${openUpgrade.number}`, governanceToken, 'PATCH', {
+          state: 'closed', state_reason: 'completed'
+        })
+        requireValue(closed?.number === openUpgrade.number && closed?.state === 'closed', '治理升级 Issue 关闭未生效')
+        await api(`${root}/issues/${openUpgrade.number}/comments`, governanceToken, 'POST', {
+          body: `${UPGRADE_COMPLETED_MARKER}\n✅ 仓库受管文件同步已完成，本升级任务已自动关闭。`
+        })
+        cachedUpgradeIssue = null
+      }
+    }
     if (rulesetState.compliant && rulesetState.hasChecks) {
       report.requiredChecksActivated = true
     } else if (rulesetState.compliant && !rulesetState.hasChecks &&
@@ -551,7 +595,6 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     const branchHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', encode([baseSha, treeSha]))),
       byte => byte.toString(16).padStart(2, '0')).join('')
     const branch = `tekal/governance-${branchHash.slice(0, 16)}`
-    const body = `${PR_MARKER}\nRefs ${reference}\n\n由 Tekal governance 管理的接入变更。必须人工审核，禁止自动合并。\n`
     const open = (await all(`${root}/pulls?state=open&base=main`, automationToken)) as Pull[]
     const managedPulls = open.filter(pull => typeof pull.body === 'string' && pull.body.includes(PR_MARKER))
     if (managedPulls.length) {
@@ -560,6 +603,12 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
       return
     }
     if (!changed) return
+    const isUpgrade = issue.state !== 'open'
+    const prRef = isUpgrade ? `#${(await ensureOpenUpgradeIssue()).number}` : reference
+    const prTitle = isUpgrade ? `chore(governance): 同步 ${repo} 受管文件` : `chore(governance): 接入 ${repo}`
+    const body = isUpgrade
+      ? `${PR_MARKER}\nRefs ${prRef}\n\n由 Tekal governance 管理的受管文件同步变更。必须人工审核，禁止自动合并。\n`
+      : `${PR_MARKER}\nRefs ${prRef}\n\n由 Tekal governance 管理的接入变更。必须人工审核，禁止自动合并。\n`
 
     let ref = await api(`${root}/git/ref/heads/${branch}`, automationToken, 'GET', undefined, true)
     let head:string
@@ -592,7 +641,7 @@ async function run(repo:string, governanceToken:string, automationToken:string, 
     let pull:Pull
     try {
       pull = await api(`${root}/pulls`, automationToken, 'POST', {
-        title: `chore(governance): 接入 ${repo}`, head: branch, base: 'main', body, draft: false
+        title: prTitle, head: branch, base: 'main', body, draft: false
       })
     } catch (error) {
       if (!(error instanceof GitHubError) || error.status !== 422) throw error
