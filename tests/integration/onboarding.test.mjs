@@ -115,6 +115,7 @@ test('signed webhook → real Queue → D1 → reconcile; merge onboarding PR au
   assert.equal(checksRuleset.rules[0].parameters.required_status_checks[0].integration_id, 1)
   assert.equal(h.github.state.issues[0].state, 'closed')
   assert.equal(h.github.state.issues[0].state_reason, 'completed')
+  assert.equal(h.github.state.milestones[0].state, 'closed')
   const checkedItems = (h.github.state.issues[0].body.match(/^- \[x\] /gm) ?? []).length
   assert.equal(checkedItems, 6)
   assert.equal(h.github.state.issueComments.length, 1)
@@ -122,6 +123,7 @@ test('signed webhook → real Queue → D1 → reconcile; merge onboarding PR au
   assert.match(h.github.state.issueComments[0].body, /<!-- tekal-governance:completed:v1 -->/)
   assert.match(h.github.state.issueComments[0].body, /已完成工作清单/)
   assert.match(h.github.state.issueComments[0].body, /Tekal governance required checks/)
+  assert.match(h.github.state.issueComments[0].body, /已同步自动关闭/)
 })
 
 test('admin /tekal sync issue comment triggers reconcile', async t => {

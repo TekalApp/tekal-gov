@@ -132,7 +132,25 @@ function harness(options = {}) {
       state.milestones.push(item)
       return json(item,201)
     }
-    if (path === `${ROOT}/issues` && method === 'GET') return json(state.issues)
+    const msMatch = path.match(new RegExp(`^${ROOT}/milestones/(\\d+)$`))
+    if (msMatch) {
+      const num = Number(msMatch[1])
+      let item = state.milestones.find(m => m.number === num)
+      if (!item && num === m0.number) { item = {...m0}; state.milestones.push(item) }
+      if (!item) return json({message: 'Not Found'}, 404)
+      if (method === 'PATCH') Object.assign(item, body)
+      return json(item)
+    }
+    if (path === `${ROOT}/issues` && method === 'GET') {
+      const parsed = new URL(url)
+      const wantState = parsed.searchParams.get('state')
+      const wantMilestone = parsed.searchParams.get('milestone')
+      const rows = state.issues.filter(item =>
+        (!wantState || wantState === 'all' || item.state === wantState) &&
+        (!wantMilestone || item.milestone?.number === Number(wantMilestone))
+      )
+      return json(rows)
+    }
     if (path === `${ROOT}/issues` && method === 'POST') {
       const created = issue(body.body,{milestone:state.milestones.find(m=>m.number===body.milestone)})
       state.issues.push(created)
@@ -596,7 +614,7 @@ test('并发接入仅允许一次创建',async t=>{
 })
 
 test('复用旧 M0 的仓库内编号，补挂未分配的接入 Task，不重复写入',async t=>{
-  const h = harness({state:{milestones:[m0],issues:[issue(undefined,{milestone:null})]}})
+  const h = harness({state:{milestones:[{...m0}],issues:[issue(undefined,{milestone:null})]}})
   t.mock.method(globalThis,'fetch',h.fetchMock)
   await execute()
   await execute()
@@ -711,6 +729,8 @@ test('受管文件齐备且基线合规时自动激活必需检查并关闭接�
   assert.match(clean.state.issueComments[0].body, /### 已完成工作清单/)
   assert.match(clean.state.issueComments[0].body, /- \[x\] 必需检查规则集 `Tekal governance required checks`/)
   assert.match(clean.state.issueComments[0].body, /Ruleset ID：8/)
+  assert.equal(clean.state.milestones[0].state, 'closed')
+  assert.match(clean.state.issueComments[0].body, /里程碑 `M0`（#17）已同步自动关闭/)
 
   // Idempotent rerun does not create duplicate rulesets or completion comments.
   const rerun = await execute()
@@ -718,6 +738,24 @@ test('受管文件齐备且基线合规时自动激活必需检查并关闭接�
   assert.equal(rerun.requiredChecksActivated, true)
   assert.equal(clean.state.rulesets.length, 2)
   assert.equal(clean.state.issueComments.length, 1)
+
+  // When another open issue shares M0, keep M0 open.
+  const keepOpen = harness({
+    rulesets: [{...rulesetBody(), id: 7}],
+    fileMatches: true,
+    state: {
+      milestones: [{...m0, state: 'open'}],
+      issues: [
+        issue(),
+        {number: 9, state: 'open', body: 'other task', milestone: m0, user: {id: 55, login: 'owner', type: 'User'}}
+      ]
+    }
+  })
+  active = keepOpen.fetchMock
+  await execute()
+  assert.equal(keepOpen.state.issues[0].state, 'closed')
+  assert.equal(keepOpen.state.milestones[0].state, 'open')
+  assert.match(keepOpen.state.issueComments[0].body, /仍有 1 个未关闭 Issue，保持开放/)
 
   // With missing managed files, checks ruleset must NOT be created.
   const pending = harness({issue: issue(), rulesets: [{...rulesetBody(), id: 7}], fileMatches: false})
