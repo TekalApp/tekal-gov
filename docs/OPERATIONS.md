@@ -101,7 +101,10 @@ git config --global user.signingkey ~/.ssh/<你的签名公钥>.pub
 
 ## 受管文件变更说明
 
-受管段文本发生变化时，`mergeManagedFile` 无法把新文本自动合并进旧文件，会以「受管文件冲突」中止，不会写坏文件。此类变更须让新版治理服务的部署与消费仓的受管文件更新尽量同批完成；其间巡检对该仓报冲突属预期。
+- 当前受管基线版本为 `tekal-v2`，共 6 个受管文件：`AGENTS.md`、`PROJECT.md`、`CLAUDE.md`、`GEMINI.md`、`.claude/settings.json` 与 `.gitignore`。
+- `AGENTS.md`、`CLAUDE.md`、`GEMINI.md` 采用首行自校验标记（`id`、`version`、`checksum`）实现整文件受管：版本兼容且校验和匹配时自动更新；正文被篡改、标记不匹配或出现未知版本时，`mergeManagedFile` 以「受管文件冲突」中止，不会覆盖文件。
+- `PROJECT.md` 仅在缺失时创建初始模板，存在后永不覆盖、永不冲突，供各仓自由维护项目说明与加严规则。
+- 退役受管路径 `docs/GOVERNANCE-CORE.md` 会被自动识别：内容完全匹配旧版 `tekal-v1` 模板时随同步 PR 自动删除；若包含人工自定义扩展或无法识别的内容，则报 `legacy-managed-file-customized` 冲突并中止，提醒人工迁移后再清理。
 
 ## 故障恢复
 

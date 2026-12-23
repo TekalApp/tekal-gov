@@ -261,25 +261,49 @@ test('#19 tekal-v4 check allows Refs with approve, rejects Closes with approve, 
   assert.equal((await check('demo', 'gov-token', '', 4, {}, closesOk.revocations)).passed, true)
 })
 
-test('#19 mergeManagedFile preserves extensions on tekal-v1, rejects unknown versions, and migrates cross-repo template names', () => {
-  const currentCore = files('demo')['docs/GOVERNANCE-CORE.md']
-  const withExtension = currentCore + '\n## 仓库自定义扩展\n\n仅加严本仓规则。\n'
-  assert.deepEqual(mergeManagedFile('demo', 'docs/GOVERNANCE-CORE.md', withExtension), { status: 'unchanged' })
+test('#19 mergeManagedFile preserves PROJECT.md, rejects tampered or unknown versions, migrates template names, and safely retires legacy core file', () => {
+  const customProject = '# demo 项目指南\n\n仅本仓维护。\n'
+  assert.deepEqual(mergeManagedFile('demo', 'PROJECT.md', customProject), { status: 'unchanged' })
 
-  for (const version of ['tekal-v0', 'tekal-v2']) {
-    const unknownVersion = currentCore.replace('tekal-v1', version)
-    assert.deepEqual(mergeManagedFile('demo', 'docs/GOVERNANCE-CORE.md', unknownVersion), {
+  const currentAgents = files('demo')['AGENTS.md']
+  const tampered = currentAgents + '\n## 未授权追加\n'
+  assert.deepEqual(mergeManagedFile('demo', 'AGENTS.md', tampered), {
+    status: 'conflict',
+    reason: 'managed-file-modified'
+  })
+
+  for (const version of ['tekal-v0', 'tekal-v99']) {
+    const unknownVersion = currentAgents.replace('version="tekal-v2"', `version="${version}"`)
+    assert.deepEqual(mergeManagedFile('demo', 'AGENTS.md', unknownVersion), {
       status: 'conflict',
-      reason: 'unrecognized-managed-block'
+      reason: 'unrecognized-managed-version'
     })
   }
 
-  const fromTemplate = files('tekal-app')['docs/GOVERNANCE-CORE.md'] + '\n## 仓库自定义扩展\n\n迁移保留。\n'
-  const migrated = mergeManagedFile('demo', 'docs/GOVERNANCE-CORE.md', fromTemplate)
+  const migrated = mergeManagedFile('demo', 'AGENTS.md', files('tekal-app')['AGENTS.md'])
   assert.equal(migrated.status, 'update')
   assert.ok(migrated.content?.includes('TekalApp/demo'))
   assert.ok(!migrated.content?.includes('适用仓库：TekalApp/tekal-app'))
-  assert.ok(migrated.content?.includes('## 仓库自定义扩展\n\n迁移保留。\n'))
+
+  const legacyCore = `# 离线核心规则
+
+- 适用仓库：TekalApp/tekal-app；治理规则版本：tekal-v1。
+- 完整规范由 TekalApp/tekal-gov 维护，固定版本为 v0.1.0，提交为 f2a034d5ed764cb80dc92aca5e4ce1d96f2b285e52124d490572f6fa8ca6204e。尚未回填固定 SHA 时，人工与 AI 操作者不得从本仓发起远端治理操作；治理服务自身执行的巡检与受管文件分发不受此限。
+- 每个 PR 关联一个主 Issue；跨仓引用使用完整仓库名。先核实 Issue、依赖、授权、验收条件及允许修改的文件范围。
+- 主会话负责范围与协调；执行者只在授权范围内修改并报告实际自测；验收须独立核对行为和证据。小任务精简分工，高风险任务分离角色。
+- 工作树保持整洁；临时材料放 staging 对应 Issue 目录，仅 staging/README.md 可进入 Git。实验材料默认放 staging，正式保留时再纳入 experiments。
+- 仓库使用 SHA-256、main 和短期分支。正式提交使用真实身份签名并遵循 Conventional Commits；main 禁止强推和删除，正式变更经 PR Squash 合并。
+- 禁止 Claude 作为作者、提交者、共同贡献者，或出现在提交及 PR 的自动署名中；本地检查不能替代远端逐提交核验。
+- 不得伪造签名、批准、验收或部署结果，不读取或输出凭据，不通过放宽检查掩盖失败。
+- 同一验收条件连续两轮失败后停止重复修改，独立复现并按根因处理；目标或验收条件变化须所有者决定。
+- 新提交使旧验收和批准失效。无法取得适用证据时标记未验证并暂停自动合并。
+- 仓库扩展只能加严核心规则，通过本仓 PR 维护；例外须记录范围、原因、补偿、批准和到期恢复方式。
+`
+  assert.deepEqual(mergeManagedFile('demo', 'docs/GOVERNANCE-CORE.md', legacyCore), { status: 'delete' })
+  assert.deepEqual(mergeManagedFile('demo', 'docs/GOVERNANCE-CORE.md', legacyCore + '\n## 仓库自定义扩展\n'), {
+    status: 'conflict',
+    reason: 'legacy-managed-file-customized'
+  })
 })
 
 // --- Reverse Test #23: consumer repo template override precedence ---
