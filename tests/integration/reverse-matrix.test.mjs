@@ -31,6 +31,7 @@ function harness(t) {
   const env = {
     GOV_KEY: rsa(), AUTO_KEY: rsa(), GOV_ID: '1', AUTO_ID: '2', GOV_INSTALL: '11', AUTO_INSTALL: '22',
     QUEUE_SECRET: randomBytes(32).toString('hex'),
+    ROUTE_PREFIX: '/tekal-gov/governance',
     ORG_ID: '3', BOT_IDS: '101,102', WEBHOOK_SECRET: randomBytes(32).toString('hex'),
     DB: db, EVENTS: { async send(job, options) { jobs.push(structuredClone(job)); delays.push(options.delaySeconds) } }
   }
@@ -39,7 +40,7 @@ function harness(t) {
   async function post(payload, event = 'repository', delivery = randomUUID()) {
     const raw = JSON.stringify(payload)
     const signature = createHmac('sha256', env.WEBHOOK_SECRET).update(raw).digest('hex')
-    return worker.fetch(new Request('https://worker.test/github', { method: 'POST', body: raw, headers: {
+    return worker.fetch(new Request('https://cfworker-tekalapp.ipzz.net/tekal-gov/governance/github', { method: 'POST', body: raw, headers: {
       'content-type': 'application/json', 'x-github-event': event,
       'x-github-delivery': delivery, 'x-hub-signature-256': `sha256=${signature}`
     } }), env)
@@ -206,6 +207,59 @@ test('#12 external non-command comment, fork repo event, and non-admin repo acti
   assert.equal(h.github.calls.length, 0)
   assert.equal(h.github.writes.length, 0)
   assert.equal(h.db.rows('revocations').length, 0)
+})
+
+test('#12 webhook route prefix rejects bare /github, path traversal, encoded slashes, invalid config, and wrong legacy host with zero writes', async t => {
+  const h = harness(t)
+  const payload = repositoryPayload(h.github.state.repository, 'created', ownerUser)
+  const raw = JSON.stringify(payload)
+  const signature = createHmac('sha256', h.env.WEBHOOK_SECRET).update(raw).digest('hex')
+  const send = (url, targetEnv = h.env) => {
+    const req = new Request(url, {
+      method: 'POST',
+      body: raw,
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'repository',
+        'x-github-delivery': randomUUID(),
+        'x-hub-signature-256': `sha256=${signature}`
+      }
+    })
+    if (req.url !== url) Object.defineProperty(req, 'url', { value: url })
+    return worker.fetch(req, targetEnv)
+  }
+  const assertSecurityHeaders = res => {
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(res.headers.get('cache-control'), 'no-store')
+    assert.equal(res.headers.get('x-frame-options'), 'DENY')
+    assert.equal(res.headers.get('content-security-policy'), "default-src 'none'; frame-ancestors 'none'")
+  }
+
+  for (const badUrl of [
+    'https://cfworker-tekalapp.ipzz.net/github',
+    'https://cfworker-tekalapp.ipzz.net/tekal-gov/governance/../governance/github',
+    'https://cfworker-tekalapp.ipzz.net//tekal-gov/governance/github',
+    'https://cfworker-tekalapp.ipzz.net/tekal-gov/governance%2fgithub',
+    'https://cfworker-tekalapp.ipzz.net/tekal-gov/governance/github/',
+    'https://evil.example/github'
+  ]) {
+    const res = await send(badUrl, { ...h.env, LEGACY_HOST: 'gov.tekal.app' })
+    assert.equal(res.status, 404, badUrl)
+    assertSecurityHeaders(res)
+  }
+
+  for (const badEnv of [
+    { ...h.env, ROUTE_PREFIX: '' },
+    { ...h.env, ROUTE_PREFIX: '/Tekal-Gov/governance' },
+    { ...h.env, LEGACY_HOST: 'https://gov.tekal.app' }
+  ]) {
+    const res = await send('https://cfworker-tekalapp.ipzz.net/tekal-gov/governance/github', badEnv)
+    assert.equal(res.status, 503)
+    assertSecurityHeaders(res)
+  }
+
+  assert.equal(h.jobs.length, 0)
+  assert.equal(h.github.writes.length, 0)
 })
 
 test('#12 positive control: legitimate admin approval passes tekal/governance', async t => {

@@ -24,7 +24,11 @@
    wrangler deploy
    ```
 
-4. 设置 HTTPS 地址为部署域名下的 /github，选择 application/json，开启 SSL 验证。检查 ping 返回 204，公开仓库真实事件返回 202，重复投递同一 ID 后核对 D1 和 GitHub 实际结果。Cron 每 15 分钟巡检开放 PR，每六小时第 17 分钟 UTC 核对仓库配置，使用只读元数据令牌列仓，执行时分别签发单仓令牌。
+4. 统一域名路由与物理命名规范：
+   - **路由规范**：`https://cfworker-{org}.ipzz.net/{repo}/{service}/*`（一级子域兼容免费 Universal SSL，并按组织隔离 Web Origin）。本仓物理 Worker 名为 `tekalapp--tekal-gov--governance`，Webhook 入口为 `https://cfworker-tekalapp.ipzz.net/tekal-gov/governance/github`（`ROUTE_PREFIX = "/tekal-gov/governance"`）。
+   - **DNS 与兜底**：由管理员在 Cloudflare Dashboard 为 `cfworker-tekalapp.ipzz.net` 配置橙云代理的 `AAAA 100::` 占位记录（RFC 6666 丢弃地址，无真实源站）并附管理备注，例如 `Placeholder (no origin) for TekalApp Workers routes. Maintained by TekalApp/tekal-gov.`；同时对未命中路由的请求配置兜底 404/WAF 拦截。
+   - **Workers Route 与最小权限部署**：在 `ipzz.net` Zone 创建 `cfworker-tekalapp.ipzz.net/tekal-gov/governance/*` 绑定至 `tekalapp--tekal-gov--governance`。仓内 `wrangler.toml` 不托管 `[[routes]]`；CI 仅配置限定到单个 Worker（`Specific worker: tekalapp--tekal-gov--governance`）的 `Account -> Workers Scripts -> Edit` API Token（不授予 `Workers Routes: Edit`、`D1: Edit`、`Queues: Edit`），放入受保护 GitHub Environment，所有 Action 固定 40 位提交 SHA，通过 `npx wrangler versions upload` / `npx wrangler versions deploy` 发布代码版本（严禁在 `pull_request` 事件读取该 Secret）。
+   - **切流与验证**：过渡期可临时配置 `LEGACY_HOST = "gov.tekal.app"` 仅对旧主机兼容 `POST /github`（避免停机）。设置 GitHub App Webhook 为新地址，选择 `application/json`，开启 SSL 验证，检查 `ping` 返回 `204`、公开仓库真实事件返回 `202`、重复投递同一 ID 后核对 D1 和 GitHub 实际结果，完成后移除 `LEGACY_HOST` 与旧 `gov.tekal.app` 路由（新建/迁移 Worker 切换 Queue Consumer 时先停旧 Consumer 避免双消费）。Cron 每 15 分钟巡检开放 PR，每六小时第 17 分钟 UTC 核对仓库配置，使用只读元数据令牌列仓，执行时分别签发单仓令牌。
 
 `wrangler.toml` 必须保留 `compatibility_flags = ["fetch_redirect_error"]`。真实 Worker 的原生 `fetch` 遇到重定向会抛出 `Invalid redirect value`；该标志使显式 `redirect: "error"` 按错误处理，避免把 3xx 误当成功响应。
 
@@ -66,7 +70,7 @@ node --test tests/integration/onboarding.test.mjs
 
 - 部署不再需要验收公钥 Secret（`VERIFIER_PUBLIC_KEY` 已随 `tekal-v4` 纯云端审批移除）；仅需 4 项 Secrets：`GOV_KEY`、`AUTO_KEY`、`WEBHOOK_SECRET`、`QUEUE_SECRET`。
 - QUEUE_SECRET 交互输入独立的高熵随机值（至少 32 随机字节），与 Webhook 密钥分离。消息签名覆盖任务 ID、仓库 ID 和原文；升级改为最小投影时须先排空旧队列和死信。旧密钥消息无法消费。不要给其他服务队列写权限、D1 写权限或读取 Worker Secrets 的权限。
-- BOT_IDS 填两个机器人数字用户 ID，顺序为 `<GOV_BOT_ID>,<AUTO_BOT_ID>`，以英文逗号分隔且无空格。组织成员身份检查需要 Governance 的组织 Members 读权限。只向 /github 发送 Governance App 的原生 JSON 投递。新仓事件应含 organization、installation、repository（含 owner、private、visibility 和稳定 ID）。不完整事件由巡检补偿。
+- BOT_IDS 填两个机器人数字用户 ID，顺序为 `<GOV_BOT_ID>,<AUTO_BOT_ID>`，以英文逗号分隔且无空格。组织成员身份检查需要 Governance 的组织 Members 读权限。仅向 `ROUTE_PREFIX + "/github"`（本仓 `/tekal-gov/governance/github`；过渡期若显式设置 `LEGACY_HOST` 则同时仅允许旧主机 `/github`）发送 Governance App 的原生 JSON 投递。域名仅承载无浏览器会话/Cookie/HTML 的纯后端 API 与 Webhook，所有响应固定返回 `X-Content-Type-Options: nosniff`、`Cache-Control: no-store`、`X-Frame-Options: DENY` 与 `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`。新仓事件应含 organization、installation、repository（含 owner、private、visibility 和稳定 ID）。不完整事件由巡检补偿。
 - Webhook 只触发重查或同步。组织所有者用未编辑的独立 PR 评论提交 `/tekal approve <绑定摘要>`（`Refs`）或 `/tekal approve-close <绑定摘要>`（`Closes`）；撤销用 `/tekal revoke`。在任意非 PR Issue 评论 `/tekal sync`（核实活跃组织管理员后）可手动触发一次 `reconcile` 同步。合入 `main` 的 PR 关闭事件（`pull_request.closed` 且 `merged: true`）也会立即入队 `:sync:` 触发自动激活或巡检。不得在评论中放私钥、令牌或敏感证据。
 
 ## 发布前本地验证

@@ -5,7 +5,7 @@
 治理已重构为纯 GitHub 端 + Cloudflare Worker 端架构（PR 审批协议 `tekal-v4`），**无需在本地安装或运行任何 `tekal` CLI、签发脚本或验收私钥**。
 
 - 双 GitHub App 均以 `All repositories` 安装至 `TekalApp`：`tekalapp-governance`（App ID `6322664`）负责配置管理、Issue/里程碑、规则集与 `tekal/governance` 检查；`tekal-automation`（App ID `6281930`）仅负责空仓签名根提交、受管分支与接入 PR。
-- Cloudflare Worker `tekal-governance`（`https://gov.tekal.app/github`）接收 Webhook、执行幂等 `reconcile`、维护 D1 撤销账本与 15 分钟 PR 巡检 / 6 小时配置巡检。
+- Cloudflare Worker 线上现状为 `tekal-governance`（`https://gov.tekal.app/github`），目标迁移终态为 `tekalapp--tekal-gov--governance`（`https://cfworker-tekalapp.ipzz.net/tekal-gov/governance/github`，`ROUTE_PREFIX=/tekal-gov/governance`，见 `#44`），接收 Webhook、执行幂等 `reconcile`、维护 D1 撤销账本与 15 分钟 PR 巡检 / 6 小时配置巡检；云端完成 DNS 占位、Route 绑定与 Webhook 切流前仍以实测现状为准。
 - 新仓默认自动补齐：`allow_squash_merge: true`、`allow_merge_commit: false`、`allow_rebase_merge: false`、`delete_branch_on_merge: true`、Secret Scanning 与推送保护、`private-vulnerability-reporting`、Actions 默认只读与禁止工作流审批 PR、Dependabot 告警与自动安全更新、`Tekal main baseline` 规则集与受管文件接入 PR。
 - **线上部署提示**：本次重构移除 `VERIFIER_PUBLIC_KEY` 依赖，并新增 `pull_request` 合并触发 `:sync:`、Issue 评论 `/tekal sync`、`delete_branch_on_merge` / `private-vulnerability-reporting` 自动修复以及受管文件齐备后自动激活 `Tekal governance required checks`。部署新 Worker 后再按下方流程使用。
 

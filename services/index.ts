@@ -8,9 +8,20 @@ type Env = {
   GOV_ID:string, GOV_INSTALL:string, GOV_KEY:string,
   AUTO_ID:string, AUTO_INSTALL:string, AUTO_KEY:string,
   ORG_ID:string, BOT_IDS:string, WEBHOOK_SECRET:string,
+  ROUTE_PREFIX:string,
+  LEGACY_HOST?:string,
   DB:Database,
   EVENTS:{send(job:Job,options?:{delaySeconds:number}):Promise<void>}
 }
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "Cache-Control": "no-store",
+  "X-Frame-Options": "DENY",
+  "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'"
+}
+const reply = (status:number) => new Response(null,{status,headers:SECURITY_HEADERS})
+const VALID_ROUTE_PREFIX = /^\/[a-z0-9-]+(?:\/[a-z0-9-]+)*$/
+const VALID_HOST = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i
 type Job = {id:string, repo:number, raw:string, proof:string}
 type Message = {body:Job, ack():void, retry(options:{delaySeconds:number}):void}
 const bytes = (s:string) => new TextEncoder().encode(s)
@@ -152,8 +163,17 @@ async function recordRevocation(e:Env,p:any,repo:number,pr:number) {
 }
 
 async function receive(req:Request,e:Env) {
-  if (req.method!=="POST" || new URL(req.url).pathname!=="/github") return new Response(null,{status:404})
-  const reply=(status:number)=>new Response(null,{status})
+  if (typeof e.ROUTE_PREFIX!=="string" || !VALID_ROUTE_PREFIX.test(e.ROUTE_PREFIX)) return reply(503)
+  let parsedUrl:URL
+  try { parsedUrl=new URL(req.url) } catch { return reply(404) }
+  const rawPath=req.url.slice(parsedUrl.origin.length).split(/[?#]/,1)[0]
+  if (rawPath!==parsedUrl.pathname) return reply(404)
+  const expectedPath=e.ROUTE_PREFIX+"/github"
+  const hasLegacyHost=e.LEGACY_HOST!==undefined
+  if (hasLegacyHost && (typeof e.LEGACY_HOST!=="string" || !VALID_HOST.test(e.LEGACY_HOST))) return reply(503)
+  const matchesCurrent=parsedUrl.pathname===expectedPath
+  const matchesLegacy=hasLegacyHost && parsedUrl.hostname.toLowerCase()===e.LEGACY_HOST!.toLowerCase() && parsedUrl.pathname==="/github"
+  if (req.method!=="POST" || (!matchesCurrent && !matchesLegacy)) return reply(404)
   const sig=req.headers.get("x-hub-signature-256")||""
   const delivery=req.headers.get("x-github-delivery")||""
   if (!e.WEBHOOK_SECRET || !/^sha256=[a-f0-9]{64}$/.test(sig) || !/^[\da-f-]{36}$/i.test(delivery)) return reply(403)
@@ -387,7 +407,7 @@ async function processJob(e:Env,j:Job) {
 
 export default {
   async fetch(req:Request,e:Env) {
-    try {return await receive(req,e)} catch {return new Response(null,{status:503})}
+    try {return await receive(req,e)} catch {return reply(503)}
   },
   async queue(batch:{messages:Message[]},e:Env) {
     for (const m of batch.messages) {

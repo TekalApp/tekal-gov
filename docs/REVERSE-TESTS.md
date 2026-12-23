@@ -7,6 +7,7 @@
 | 12.1 | 外部贡献者命令（含 `approve`、`approve-close`、`revoke` 与 `/tekal sync`）不能写撤销、提升权限或通过检查 | `tests/integration/reverse-matrix.test.mjs` | `#12 external contributor commands cannot write revocations, escalate grants, or pass checks` |
 | 12.2 | 外部普通评论、fork 仓事件和非管理员仓库操作零写入 | `tests/integration/reverse-matrix.test.mjs` | `#12 external non-command comment, fork repo event, and non-admin repo action return 204 with zero writes` |
 | 12.3 | 合法管理员审批可以通过 `tekal/governance` | `tests/integration/reverse-matrix.test.mjs` | `#12 positive control: legitimate admin approval passes tekal/governance` |
+| 12.4 | Webhook 路由拒绝裸 `/github`、路径穿越、编码斜杠、非法配置与错误旧主机且零写入并带安全响应头 | `tests/integration/reverse-matrix.test.mjs` | `#12 webhook route prefix rejects bare /github, path traversal, encoded slashes, invalid config, and wrong legacy host with zero writes` |
 | 18.1 | `private-vulnerability-reporting` 或必需检查规则集写入失败时安全中止且不弱化基线 | `packages/core/reverse-matrix.test.ts` | `#18 reconcile aborts safely when private-vulnerability-reporting or checks ruleset write fails` |
 | 18.2 | reconcile 创建 PR 返回 500 时写脱敏失败报告、保留规则并可恢复 | `tests/integration/reverse-matrix.test.mjs` | `#18 reconcile POST /pulls 500 writes sanitized failed report, keeps baseline ruleset, and recovers without duplicates` |
 | 18.3 | reconcile 创建 PR 返回 403 时不覆盖报告、不弱化规则 | `tests/integration/reverse-matrix.test.mjs` | `#18 reconcile 403 permission error aborts without overwriting issue report or weakening ruleset` |
