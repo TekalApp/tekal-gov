@@ -15,15 +15,27 @@ const pem=()=>generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export(
 const jobs=[], delays=[], grants=[], outcomes=[]
 const env={GOV_KEY:pem(),AUTO_KEY:pem(),GOV_ID:'1',AUTO_ID:'2',GOV_INSTALL:'11',AUTO_INSTALL:'22',
  QUEUE_SECRET:randomUUID(),
+ ROUTE_PREFIX:'/tekal-gov/governance',
  ORG_ID:'3',BOT_IDS:'9,10',WEBHOOK_SECRET:randomUUID(),EVENTS:{send:(j,o)=>{delays.push(o.delaySeconds);jobs.push(JSON.parse(JSON.stringify(j)))}},
  DB:createD1(resolve(import.meta.dirname,'..'))}
 const account={login:'TekalApp',id:3}
 const repository={fork:false,archived:false,size:0,default_branch:'main',full_name:'TekalApp/demo',owner:account,visibility:'public',private:false,id:5,name:'demo'}
 const payload={organization:account,repository,installation:{id:11},action:'created'}
-async function post(p,valid=true,type='repository'){
+const webhookUrl='https://cfworker-tekalapp.ipzz.net/tekal-gov/governance/github'
+async function postTo(url,p,valid=true,type='repository',targetEnv=env){
  const body=JSON.stringify(p)
- const headers={'x-github-event':type,'content-type':'application/json','x-github-delivery':randomUUID(),'x-hub-signature-256':'sha256='+createHmac('sha256',env.WEBHOOK_SECRET).update(body+(valid?'':'x')).digest('hex')}
- return (await worker.fetch(new Request('https://test/github',{method:'POST',body,headers}),env)).status
+ const headers={'x-github-event':type,'content-type':'application/json','x-github-delivery':randomUUID(),'x-hub-signature-256':'sha256='+createHmac('sha256',targetEnv.WEBHOOK_SECRET).update(body+(valid?'':'x')).digest('hex')}
+ const req=new Request(url,{method:'POST',body,headers})
+ if(req.url!==url) Object.defineProperty(req,'url',{value:url})
+ const res=await worker.fetch(req,targetEnv)
+ assert.equal(res.headers.get('x-content-type-options'),'nosniff')
+ assert.equal(res.headers.get('cache-control'),'no-store')
+ assert.equal(res.headers.get('x-frame-options'),'DENY')
+ assert.equal(res.headers.get('content-security-policy'),"default-src 'none'; frame-ancestors 'none'")
+ return res.status
+}
+async function post(p,valid=true,type='repository'){
+ return postTo(webhookUrl,p,valid,type)
 }
 assert.equal(await post(payload,false),403)
 assert.equal(await post(payload,true,'check_run'),204)
@@ -41,7 +53,27 @@ const original=env.EVENTS.send
 env.EVENTS.send=async()=>{throw Error()}
 assert.equal(await post(payload),503)
 env.EVENTS.send=original
-assert.equal((await worker.fetch(new Request('https://test/github'),env)).status,404)
+const getRes=await worker.fetch(new Request(webhookUrl),env)
+assert.equal(getRes.status,404)
+assert.equal(getRes.headers.get('x-content-type-options'),'nosniff')
+assert.equal(getRes.headers.get('cache-control'),'no-store')
+for(const badUrl of [
+ 'https://cfworker-tekalapp.ipzz.net/github',
+ 'https://cfworker-tekalapp.ipzz.net/tekal-gov/governance/../governance/github',
+ 'https://cfworker-tekalapp.ipzz.net//tekal-gov/governance/github',
+ 'https://cfworker-tekalapp.ipzz.net/tekal-gov/governance%2fgithub',
+ 'https://cfworker-tekalapp.ipzz.net/tekal-gov/governance/github/'
+]) {
+ assert.equal(await postTo(badUrl,payload,true,'ping'),404,badUrl)
+}
+for(const badPrefix of [undefined,'','tekal-gov','/Tekal-Gov/governance','/tekal-gov/../x']) {
+ assert.equal(await postTo(webhookUrl,payload,true,'ping',{...env,ROUTE_PREFIX:badPrefix}),503,String(badPrefix))
+}
+assert.equal(await postTo(webhookUrl,payload,true,'ping',{...env,LEGACY_HOST:'invalid host/path'}),503)
+const legacyEnv={...env,LEGACY_HOST:'gov.tekal.app'}
+assert.equal(await postTo('https://gov.tekal.app/github',payload,true,'ping',legacyEnv),204)
+assert.equal(await postTo('https://evil.example/github',payload,true,'ping',legacyEnv),404)
+assert.equal(await postTo('https://cfworker-tekalapp.ipzz.net/github',payload,true,'ping',legacyEnv),404)
 let fail=true,privateNow=false,autoTokens=0,githubFailure=0
 let created, tree=false
 globalThis.fetch=async(url,opts)=>{

@@ -1,12 +1,13 @@
-name = "tekal-governance"
+name = "tekalapp--tekal-gov--governance"
 main = "index.ts"
 compatibility_date = "2025-09-01"
 # Native fetch rejects redirects; surface that as an error, not a 3xx response.
 compatibility_flags = ["fetch_redirect_error"]
 workers_dev = false
-[[routes]]
-pattern = "gov.tekal.app"
-custom_domain = true
+# Routes are managed by an administrator in the Cloudflare Dashboard (not CI):
+# - DNS placeholder: cfworker-tekalapp.ipzz.net -> AAAA 100:: (proxied, commented)
+# - Workers Route: cfworker-tekalapp.ipzz.net/tekal-gov/governance/* -> tekalapp--tekal-gov--governance
+# Keeping [[routes]] out of wrangler.toml lets CI use a per-worker Scripts: Edit token only.
 [triggers]
 crons = ["2,17,32,47 * * * *"]
 [[d1_databases]]
@@ -29,3 +30,5 @@ GOV_INSTALL = "195514901"
 AUTO_ID = "6281930"
 AUTO_INSTALL = "194441968"
 BOT_IDS = "371732096,370665960"
+ROUTE_PREFIX = "/tekal-gov/governance"
+# During cutover only, set LEGACY_HOST = "gov.tekal.app" to accept POST /github on the old host; remove after cutover.

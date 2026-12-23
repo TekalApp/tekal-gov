@@ -24,6 +24,7 @@ function harness(t) {
   const env = {
     GOV_KEY: rsa(), AUTO_KEY: rsa(), GOV_ID: '1', AUTO_ID: '2', GOV_INSTALL: '11', AUTO_INSTALL: '22',
     QUEUE_SECRET: randomBytes(32).toString('hex'),
+    ROUTE_PREFIX: '/tekal-gov/governance',
     ORG_ID: '3', BOT_IDS: '101,102', WEBHOOK_SECRET: randomBytes(32).toString('hex'),
     DB: db, EVENTS: { async send(job, options) { jobs.push(structuredClone(job)); delays.push(options.delaySeconds) } }
   }
@@ -32,7 +33,7 @@ function harness(t) {
   async function post(payload, event = 'repository', delivery = randomUUID()) {
     const raw = JSON.stringify(payload)
     const signature = createHmac('sha256', env.WEBHOOK_SECRET).update(raw).digest('hex')
-    return worker.fetch(new Request('https://worker.test/github', { method: 'POST', body: raw, headers: {
+    return worker.fetch(new Request('https://cfworker-tekalapp.ipzz.net/tekal-gov/governance/github', { method: 'POST', body: raw, headers: {
       'content-type': 'application/json', 'x-github-event': event,
       'x-github-delivery': delivery, 'x-hub-signature-256': `sha256=${signature}`
     } }), env)
